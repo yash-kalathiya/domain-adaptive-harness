@@ -318,3 +318,54 @@ async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
         assert result["score"]["correct"] is False
     assert b"Independent verification failed" in seen[-1]
     assert all(b"367412008" not in body and b"private_program_923151" not in body for body in seen)
+
+
+@pytest.mark.parametrize("arm", ["A2", "A3"])
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_tool_arms_share_one_json_only_format_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arm: str,
+    recovers: bool,
+) -> None:
+    monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:18181/v1")
+    requests: list[dict[str, object]] = []
+    malformed = {"choices": [{"message": {"role": "assistant", "content": "Please escalate."}}]}
+
+    def scripted(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            if arm == "A3":
+                return tool_reply("firm_rule_gate", {})
+            return tool_reply("lookup_evidence", {"query": "jurisdiction"})
+        if len(requests) == 2 or not recovers:
+            return httpx.Response(200, json=malformed)
+        assert len(requests) == 3
+        return reply(
+            {"answer": "escalate", "evidence_ids": ["fact-1"], "rule_ids": ["missing_fact"]}
+        )
+
+    async with api(tmp_path / "runs.sqlite3", httpx.MockTransport(scripted)) as client:
+        response = await client.post(
+            "/runs",
+            json={"workflow": "intake", "arm": arm, "model_profile": "local", "task_limit": 1},
+        )
+        assert response.status_code == 202
+        run_id = response.json()["run_id"]
+        assert (await complete(client, run_id))["status"] == "completed"
+        (result,) = (await client.get(f"/runs/{run_id}/results")).json()
+        assert result["status"] == ("escalated" if recovers else "unresolved")
+        assert result["score"]["correct"] is recovers
+        if not recovers:
+            assert result["candidate"] is None
+        assert result["verification"] == ("passed" if arm == "A3" and recovers else "not_applied")
+        trace = (await client.get(f"/runs/{run_id}/traces")).json()
+        (retry,) = [event for event in trace if event["kind"] == "format_retry"]
+        assert retry["detail"]["step"] == 2
+
+    assert len(requests) == 3
+    assert "tools" in requests[0]
+    assert ("tools" in requests[1]) is (arm == "A2")
+    assert "tools" not in requests[2]
+    assert "tool_choice" not in requests[2]
+    assert requests[2]["response_format"] == {"type": "json_object"}
