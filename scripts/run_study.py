@@ -1,0 +1,160 @@
+"""Submit matched local Evaluation Runs and save measured summaries."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+from time import monotonic, sleep
+from typing import Any
+
+import httpx
+
+
+def interval(successes: int, tasks: int) -> list[float] | None:
+    if not tasks:
+        return None
+    z = 1.96
+    p = successes / tasks
+    divisor = 1 + z**2 / tasks
+    center = (p + z**2 / (2 * tasks)) / divisor
+    width = z * math.sqrt((p * (1 - p) + z**2 / (4 * tasks)) / tasks) / divisor
+    return [round(max(0, center - width), 4), round(min(1, center + width), 4)]
+
+
+def measure(client: httpx.Client, parameters: dict[str, Any]) -> dict[str, Any]:
+    started = monotonic()
+    response = client.post("/runs", json=parameters)
+    response.raise_for_status()
+    job = response.json()
+    route = "/runs/" + job["run_id"]
+    while job["status"] in {"queued", "running"}:
+        if monotonic() - started > 900:
+            raise TimeoutError(f"{job['run_id']} exceeded the client wait time")
+        sleep(0.75)
+        response = client.get(route)
+        response.raise_for_status()
+        job = response.json()
+    response = client.get(route + "/results")
+    response.raise_for_status()
+    results = response.json()
+    response = client.get(route + "/traces")
+    response.raise_for_status()
+    traces = response.json()
+    correct = sum(bool(row["score"] and row["score"]["correct"]) for row in results)
+    grounded = [
+        row["score"]["grounded"]
+        for row in results
+        if row["score"] and row["score"]["grounded"] is not None
+    ]
+    states = sorted({row["status"] for row in results})
+    summary = {
+        "run": job,
+        "cases": len(results),
+        "correct": correct,
+        "correct_95_wilson": interval(correct, len(results)),
+        "grounded": sum(grounded) if grounded else None,
+        "grounding_cases": len(grounded),
+        "statuses": {state: sum(row["status"] == state for row in results) for state in states},
+        "model_calls": sum(event["kind"] == "model" for event in traces),
+        "tool_calls": sum(event["kind"] == "tool" for event in traces),
+        "total_tokens": sum(row["usage"].get("total_tokens", 0) for row in results),
+        "latency_ms": [row["latency_ms"] for row in results],
+        "case_results": [
+            {
+                "task_id": row["task_id"],
+                "status": row["status"],
+                "trace_id": row["trace_id"],
+                "score": row["score"],
+                "detail": row["detail"],
+            }
+            for row in results
+        ],
+    }
+    print(
+        f"{parameters}: {correct}/{len(results)} correct, {job['status']} ({job['run_id']})",
+        flush=True,
+    )
+    return summary
+
+
+def pairs(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    comparisons = {}
+    for workflow in ("intake", "finqa"):
+        a2, a3 = (
+            {
+                row["task_id"]: bool(row["score"] and row["score"]["correct"])
+                for run in rows
+                if run["run"]["config"]["workflow"] == workflow
+                and run["run"]["config"]["arm"] == arm
+                for row in run["case_results"]
+            }
+            for arm in ("A2", "A3")
+        )
+        if set(a2) != set(a3):
+            raise ValueError(f"Unmatched results for {workflow}")
+        comparisons[workflow] = {
+            "both_correct": sum(a2[key] and a3[key] for key in a2),
+            "only_A2": sum(a2[key] and not a3[key] for key in a2),
+            "only_A3": sum(a3[key] and not a2[key] for key in a2),
+            "both_incorrect": sum(not a2[key] and not a3[key] for key in a2),
+        }
+    return comparisons
+
+
+def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
+    if mode == "feasibility":
+        configs = [
+            {
+                "workflow": workflow,
+                "harness": harness,
+                "arm": "A3",
+                "split": "development",
+                "task_limit": 1,
+            }
+            for harness in ("python", "langgraph")
+            for workflow in ("intake", "finqa")
+        ]
+    elif mode == "baselines":
+        configs = [
+            {
+                "workflow": "finqa",
+                "harness": selected_harness,
+                "arm": arm,
+                "split": "development",
+                "task_limit": 2,
+            }
+            for arm in ("A0", "A1")
+        ]
+    else:
+        configs = [
+            {
+                "workflow": workflow,
+                "harness": selected_harness,
+                "arm": arm,
+                "split": "heldout",
+                "task_limit": 2,
+            }
+            for workflow in ("intake", "finqa")
+            for arm in ("A2", "A3")
+        ]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    summary: dict[str, Any] = {"mode": mode, "runs": []}
+    with httpx.Client(base_url=url, timeout=10, trust_env=False) as client:
+        for config in configs:
+            summary["runs"].append(
+                measure(client, {**config, "model_profile": "local", "seed": 42})
+            )
+            output.write_text(json.dumps(summary, indent=2) + "\n")
+    if mode == "pilot":
+        summary["paired"] = pairs(summary["runs"])
+        output.write_text(json.dumps(summary, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["feasibility", "baselines", "pilot"])
+    parser.add_argument("--url", default="http://127.0.0.1:18182")
+    parser.add_argument("--harness", default="python", choices=["python", "langgraph"])
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    study(args.url, args.mode, args.output, args.harness)

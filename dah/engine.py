@@ -1,0 +1,262 @@
+import asyncio
+import json
+from decimal import DecimalException
+from time import perf_counter
+from typing import TypedDict
+
+import httpx
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langsmith import tracing_context
+from pydantic import JsonValue, ValidationError
+
+from dah.contracts import Candidate, Evidence, Outcome, Result, RunConfig, TraceEvent
+from dah.domain import JSON_OBJECT, PreparedTask, manifest, prompt, retrieve, tool_registry, verify
+from dah.model import Message, Model
+
+STEP_LIMIT = 15
+TOOL_LIMIT = 10
+TIME_LIMIT = 120
+CONTEXT_BUDGET = 6500
+PROMPT_REVISION = "pilot-3"
+
+
+def initial_evidence(prepared: PreparedTask, config: RunConfig) -> list[Evidence]:
+    if config.arm != "A0":
+        return retrieve(prepared.evidence, str(prepared.task.inputs["question"]))
+    evidence = []
+    size = 0
+    for item in prepared.evidence:
+        size += len(item.model_dump_json().encode())
+        if size > 3800:
+            break
+        evidence.append(item)
+    return evidence
+
+
+class Execution:
+    def __init__(self, prepared: PreparedTask, config: RunConfig, model: Model, trace_id: str):
+        self.prepared = prepared
+        self.config = config
+        self.model = model
+        self.started = perf_counter()
+        self.result = Result(
+            task_id=prepared.task.task_id,
+            trace_id=trace_id,
+            status="unresolved",
+            backend=model.revision,
+        )
+        self.trace: list[TraceEvent] = []
+        self.done = False
+        self.steps = 0
+        self.tool_calls = 0
+        self.revisions = 0
+        self.final_only = False
+        self.adapter = manifest(prepared.task.domain) if config.arm == "A3" else None
+        evidence = initial_evidence(prepared, config)
+        self.available = {row.evidence_id for row in evidence}
+        if prepared.task.domain == "intake":
+            self.available.update(row.evidence_id for row in prepared.evidence)
+            evidence = list(prepared.evidence)
+        names = (
+            tuple(self.adapter.tools)
+            if self.adapter
+            else (("lookup_evidence",) if config.arm == "A2" else ())
+        )
+        self.tools = tool_registry(prepared, names, self.available)
+        self.schemas = [tool.schema() for tool in self.tools.values()]
+        self.messages = [
+            Message(
+                role="user",
+                content=prompt(prepared, evidence, config.arm, self.adapter),
+            )
+        ]
+        self.event(
+            "configuration",
+            {
+                "arm": config.arm,
+                "harness": config.harness,
+                "model": model.revision,
+                "prompt_revision": PROMPT_REVISION,
+                "adapter": self.adapter.version if self.adapter else None,
+                "prompt": self.messages[0].content,
+                "tools": [JSON_OBJECT.validate_python(schema) for schema in self.schemas],
+                "evidence_count": len(evidence),
+                "a0_preview_truncated": config.arm == "A0"
+                and len(evidence) < len(prepared.evidence),
+            },
+        )
+
+    def event(self, kind: str, detail: dict[str, JsonValue]) -> None:
+        self.trace.append(
+            TraceEvent(
+                task_id=self.result.task_id,
+                trace_id=self.result.trace_id,
+                kind=kind,
+                detail=detail,
+            )
+        )
+
+    def finish(self, status: Outcome, detail: str | None = None) -> None:
+        self.done = True
+        self.result.status = status
+        self.result.detail = detail
+        self.result.latency_ms = round((perf_counter() - self.started) * 1000, 3)
+        self.event("terminal", {"status": status, "detail": detail})
+
+    def rejected(self, reason: str) -> None:
+        self.result.verification = "failed" if self.adapter else "not_applied"
+        self.event("verification", {"passed": False, "reason": reason})
+        if self.adapter and self.revisions == 0:
+            self.revisions += 1
+            self.final_only = False
+            self.messages.append(
+                Message(
+                    role="user",
+                    content=f"Independent verification failed. Revise once. {reason}",
+                )
+            )
+        else:
+            self.finish("unresolved", reason)
+
+    async def step(self) -> None:
+        limit = 1 if self.config.arm in {"A0", "A1"} else STEP_LIMIT
+        size = sum(
+            len(message.model_dump_json(exclude_none=True).encode()) for message in self.messages
+        )
+        size += len(json.dumps(self.schemas).encode())
+        if self.steps >= limit or size > CONTEXT_BUDGET:
+            self.finish("exhausted", "Model step or context budget exhausted")
+            return
+        self.steps += 1
+        start = perf_counter()
+        try:
+            required_tool = None
+            if self.adapter and self.steps == 1:
+                required_tool = "firm_rule_gate" if self.prepared.task.domain == "intake" else "any"
+            schemas = [] if self.final_only else self.schemas
+            response = await self.model.complete(
+                self.messages,
+                schemas,
+                self.config,
+                required_tool=required_tool,
+            )
+        except (httpx.HTTPError, ValueError) as exc:
+            self.event("model", {"step": self.steps, "error": type(exc).__name__})
+            self.finish("error", "Model endpoint error or malformed response")
+            return
+        usage = response.counts()
+        for name, count in usage.items():
+            self.result.usage[name] = self.result.usage.get(name, 0) + count
+        choice = response.choices[0]
+        reply = choice.message
+        self.event(
+            "model",
+            {
+                "step": self.steps,
+                "latency_ms": round((perf_counter() - start) * 1000, 3),
+                "usage": JSON_OBJECT.validate_python(usage),
+                "message": JSON_OBJECT.validate_python(reply.model_dump(exclude_none=True)),
+            },
+        )
+        if choice.finish_reason == "length":
+            self.finish("exhausted", "Model output limit reached")
+            return
+        self.messages.append(reply)
+
+        if reply.tool_calls:
+            if not schemas:
+                self.finish("unresolved", "The selected arm cannot call tools")
+                return
+            if self.tool_calls + len(reply.tool_calls) > TOOL_LIMIT:
+                self.finish("exhausted", "Tool-call budget exhausted")
+                return
+            for call in reply.tool_calls:
+                self.tool_calls += 1
+                name = call.function.name
+                tool = self.tools.get(name)
+                try:
+                    if tool is None or not call.id:
+                        raise ValueError(
+                            "Tool is outside this task's allowlist or call ID is missing"
+                        )
+                    output = tool.call(call.function.arguments)
+                except (ValueError, DecimalException) as exc:
+                    output = {"error": str(exc)}
+                self.event("tool", {"name": name, "call_id": call.id, "output": output})
+                self.messages.append(
+                    Message(role="tool", tool_call_id=call.id, content=json.dumps(output))
+                )
+                if (
+                    self.adapter
+                    and name in {"firm_rule_gate", "calculate"}
+                    and isinstance(output, dict)
+                    and "error" not in output
+                ):
+                    self.final_only = True
+            if self.final_only:
+                self.messages.append(
+                    Message(
+                        role="user",
+                        content="Copy the tool's JSON fields and values into your final JSON. "
+                        "The answer must be exactly the tool's answer string with no added prose.",
+                    )
+                )
+            return
+
+        try:
+            candidate = Candidate.model_validate_json(reply.content or "")
+        except ValidationError:
+            self.rejected("Return the structured JSON answer with the required fields")
+            return
+        if self.adapter:
+            problem = verify(self.prepared, candidate, self.available)
+            if problem:
+                self.rejected(problem)
+                return
+            self.result.verification = "passed"
+            self.event("verification", {"passed": True})
+        if self.prepared.task.domain == "intake":
+            if candidate.answer not in {"accept", "decline", "escalate"}:
+                self.finish("unresolved", "Intake decision is outside the result contract")
+                return
+            if candidate.answer in {"decline", "escalate"}:
+                candidate.requires_review = True
+        self.result.candidate = candidate
+        self.finish("escalated" if candidate.answer == "escalate" else "answered")
+
+
+class GraphState(TypedDict):
+    done: bool
+
+
+def build_graph(
+    execution: Execution,
+) -> CompiledStateGraph[GraphState, None, GraphState, GraphState]:
+    async def advance(state: GraphState) -> GraphState:
+        await execution.step()
+        return {"done": execution.done}
+
+    async def route(state: GraphState) -> str:
+        return END if state["done"] else "advance"
+
+    graph = StateGraph(GraphState)
+    graph.add_node("advance", advance)
+    graph.add_edge(START, "advance")
+    graph.add_conditional_edges("advance", route, {"advance": "advance", END: END})
+    return graph.compile()
+
+
+async def execute(execution: Execution) -> tuple[Result, list[TraceEvent]]:
+    try:
+        async with asyncio.timeout(TIME_LIMIT):
+            if execution.config.harness == "langgraph":
+                graph = build_graph(execution)
+                with tracing_context(enabled=False):
+                    await graph.ainvoke({"done": False}, config={"recursion_limit": STEP_LIMIT + 2})
+            else:
+                while not execution.done:
+                    await execution.step()
+    except TimeoutError:
+        execution.finish("exhausted", "Task deadline exceeded")
+    return execution.result, execution.trace

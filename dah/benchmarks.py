@@ -1,0 +1,307 @@
+import json
+import re
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from dah.contracts import Candidate, Evidence, RunConfig, Score, Task
+from dah.domain import JSON_OBJECT, PreparedTask
+
+FINQA_REVISION = "0f16e2867befa6840783e58be38c9efb9229d742"
+# Small, declared pilot of binary operations. Upstream IDs are retained in results.
+FINQA_IDS = {
+    "development": ("PM/2017/page_38.pdf-1", "PNC/2013/page_62.pdf-2"),
+    "heldout": ("UNP/2011/page_33.pdf-3", "SNA/2013/page_84.pdf-2"),
+}
+
+
+@dataclass(frozen=True)
+class Reference:
+    answer: str
+    evidence_groups: tuple[frozenset[str], ...] = ()
+    program: str | None = None
+
+
+@dataclass(frozen=True)
+class Example:
+    prepared: PreparedTask
+    reference: Reference
+
+
+@dataclass(frozen=True)
+class Benchmark:
+    revision: str
+    examples: tuple[Example, ...]
+
+
+def numeric(text: str) -> Decimal | None:
+    value = text.strip().replace(",", "").replace("$", "").strip()
+    if value.startswith("(") and value.endswith(")"):
+        value = "-" + value[1:-1].strip()
+    try:
+        answer = Decimal(value.removesuffix("%").strip())
+    except InvalidOperation:
+        return None
+    return (answer / 100 if value.endswith("%") else answer) if answer.is_finite() else None
+
+
+def score(example: Example, candidate: Candidate | None) -> Score:
+    reference = example.reference
+    grounded = None
+    if reference.evidence_groups:
+        grounded = candidate is not None and all(
+            group.intersection(candidate.evidence_ids) for group in reference.evidence_groups
+        )
+    if candidate is None:
+        return Score(correct=False, grounded=grounded)
+    if example.prepared.task.domain == "finqa":
+        actual, expected = numeric(candidate.answer), numeric(reference.answer)
+        # FinQA's reference evaluator compares its published answers to five decimal places.
+        correct = (
+            actual is not None
+            and expected is not None
+            and abs(actual) < Decimal("1e20")
+            and round(actual, 5) == round(expected, 5)
+        )
+    else:
+        correct = candidate.answer.strip().casefold() == reference.answer.casefold()
+    return Score(correct=correct, grounded=grounded)
+
+
+PROFILE = {
+    "area": "housing",
+    "jurisdiction": "california",
+    "referral": "Synthetic legal aid referral desk",
+}
+
+
+def legal_case(
+    task_id: str, fragments: tuple[str, ...], answer: str, required: tuple[int, ...]
+) -> Example:
+    evidence = tuple(
+        Evidence(evidence_id=f"fact-{i}", text=text) for i, text in enumerate(fragments, 1)
+    )
+    return Example(
+        PreparedTask(
+            Task(
+                task_id=task_id,
+                domain="intake",
+                task_type="intake_triage",
+                inputs=JSON_OBJECT.validate_python(
+                    {
+                        "question": "Recommend a decision under the supplied firm rules.",
+                        "inquiry": list(fragments),
+                        "firm_profile": PROFILE,
+                        "rules": [
+                            "Decline with human review for a confirmed conflict.",
+                            "Escalate if practice area or jurisdiction is missing.",
+                            "Decline with review if the area or jurisdiction does not match.",
+                            "Accept a matching case when no conflict is reported; otherwise escalate.",
+                        ],
+                    }
+                ),
+                allowed_tools=("lookup_evidence", "firm_rule_gate"),
+            ),
+            evidence,
+        ),
+        Reference(answer, tuple(frozenset({f"fact-{i}"}) for i in required)),
+    )
+
+
+def synthetic_finance() -> Example:
+    return Example(
+        PreparedTask(
+            Task(
+                task_id="finance-fixture-001",
+                domain="finqa",
+                task_type="numerical_qa",
+                inputs={"question": "What was the increase in revenue from 2023 to 2024?"},
+                allowed_tools=("lookup_evidence", "calculate"),
+            ),
+            (
+                Evidence(
+                    evidence_id="cell-1-1",
+                    text="Revenue 2024 millions: 15.20",
+                    value="15.20",
+                    unit="million",
+                ),
+                Evidence(
+                    evidence_id="cell-1-2",
+                    text="Revenue 2023 millions: 10.05",
+                    value="10.05",
+                    unit="million",
+                ),
+            ),
+        ),
+        Reference("5.15", (frozenset({"cell-1-1"}), frozenset({"cell-1-2"}))),
+    )
+
+
+class FinQAAnswer(BaseModel):
+    question: str
+    exe_ans: float | int | str
+    program: str
+    gold_inds: dict[str, str] = Field(default_factory=dict)
+
+
+class FinQARow(BaseModel):
+    id: str
+    pre_text: list[str]
+    post_text: list[str]
+    table: list[list[str]]
+    qa: FinQAAnswer
+
+
+def source_unit(text: str, raw: str) -> str:
+    if "%" in raw:
+        return "ratio"
+    for scale in ("thousand", "million", "billion"):
+        if re.search(rf"\b{scale}s?\b", text, re.IGNORECASE):
+            return scale
+    return "number"
+
+
+def finqa_case(row: FinQARow) -> Example:
+    evidence: list[Evidence] = []
+    groups: dict[str, set[str]] = {key: set() for key in row.qa.gold_inds}
+    headers = row.table[0]
+    scale_context = " ".join(row.pre_text[-4:])
+    for ri, cells in enumerate(row.table[1:], 1):
+        if not cells:
+            continue
+        for ci, raw in enumerate(cells[1:], 1):
+            header = headers[ci] if ci < len(headers) else ""
+            label = " ".join((cells[0], header))
+            value = numeric(raw)
+            evidence_id = f"cell-{ri}-{ci}"
+            unit = source_unit(label + " " + row.qa.question + " " + scale_context, raw)
+            evidence.append(
+                Evidence(
+                    evidence_id=evidence_id,
+                    text=f"{label}: {raw}",
+                    value=str(value) if value is not None else None,
+                    unit=unit if value is not None else None,
+                )
+            )
+            if value is not None and f"table_{ri}" in groups:
+                groups[f"table_{ri}"].add(evidence_id)
+    for i, sentence in enumerate([*row.pre_text, *row.post_text]):
+        evidence_id = f"text-{i}"
+        evidence.append(Evidence(evidence_id=evidence_id, text=sentence))
+        if f"text_{i}" in groups:
+            groups[f"text_{i}"].add(evidence_id)
+    annotations = tuple(frozenset(group) for group in groups.values())
+    gold_ids = set().union(*annotations)
+    binary = re.fullmatch(r"(?:add|subtract|multiply|divide)\(([^,]+),\s*([^,]+)\)", row.qa.program)
+    if binary:
+        operands = [
+            frozenset(
+                item.evidence_id
+                for item in evidence
+                if item.evidence_id in gold_ids
+                and item.value is not None
+                and numeric(item.value) == numeric(value)
+            )
+            for value in binary.groups()
+        ]
+        if all(operands):
+            annotations = tuple(operands)
+    return Example(
+        PreparedTask(
+            Task(
+                task_id=row.id,
+                domain="finqa",
+                task_type="numerical_qa",
+                inputs={"question": row.qa.question},
+                allowed_tools=("lookup_evidence", "calculate"),
+            ),
+            tuple(evidence),
+        ),
+        Reference(str(row.qa.exe_ans), annotations, row.qa.program),
+    )
+
+
+@dataclass
+class Benchmarks:
+    directory: Path
+    finqa: dict[str, Benchmark] = field(init=False, default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for split, ids in FINQA_IDS.items():
+            file = self.directory / ("dev.json" if split == "development" else "test.json")
+            if not file.is_file():
+                continue
+            content = file.read_bytes()
+            records = {row["id"]: row for row in json.loads(content) if row["id"] in ids}
+            examples = tuple(finqa_case(FinQARow.model_validate(records[key])) for key in ids)
+            self.finqa[split] = Benchmark(sha256(content).hexdigest(), examples)
+
+    def load(self, config: RunConfig) -> Benchmark:
+        if config.workflow == "fixture":
+            return Benchmark(
+                "fixture-1",
+                (
+                    Example(
+                        PreparedTask(
+                            Task(
+                                task_id="fixture-001",
+                                domain="fixture",
+                                task_type="direct_answer",
+                                inputs={"question": "What is 2 + 3?"},
+                            ),
+                            (),
+                        ),
+                        Reference("5"),
+                    ),
+                ),
+            )
+        if config.workflow == "finqa":
+            if config.model_profile == "fixture":
+                return Benchmark("finance-fixture-1", (synthetic_finance(),))
+            if config.split not in self.finqa:
+                raise ValueError("Install the pinned FinQA data before submitting this split")
+            return self.finqa[config.split]
+        if config.split == "development":
+            return Benchmark(
+                "intake-development-1",
+                (
+                    legal_case("intake-dev-001", ("This is a housing matter.",), "escalate", (1,)),
+                    legal_case(
+                        "intake-dev-002",
+                        (
+                            "This is a housing matter.",
+                            "I live in California.",
+                            "No conflict reported.",
+                        ),
+                        "accept",
+                        (1, 2, 3),
+                    ),
+                ),
+            )
+        return Benchmark(
+            "intake-heldout-1",
+            (
+                legal_case(
+                    "intake-test-001",
+                    (
+                        "I need help with housing.",
+                        "The property is in California.",
+                        "No conflict reported.",
+                    ),
+                    "accept",
+                    (1, 2, 3),
+                ),
+                legal_case(
+                    "intake-test-002",
+                    (
+                        "I have a housing dispute.",
+                        "The property is in Nevada.",
+                    ),
+                    "decline",
+                    (2,),
+                ),
+            ),
+        )

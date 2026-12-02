@@ -1,0 +1,8 @@
+.git
+.lwc
+.venv
+data
+__pycache__
+.pytest_cache
+.ruff_cache
+.mypy_cache

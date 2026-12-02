@@ -1,0 +1,203 @@
+import asyncio
+import fcntl
+import logging
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from hashlib import sha256
+from pathlib import Path
+from typing import Annotated
+from uuid import uuid4
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request
+
+from dah.benchmarks import Benchmarks, score
+from dah.contracts import Result, RunConfig, RunRecord, TraceEvent
+from dah.domain import manifest
+from dah.engine import PROMPT_REVISION, Execution, execute
+from dah.model import Model, OpenAIModel
+from dah.scripted import fixture_model
+from dah.store import RunStore
+
+logger = logging.getLogger(__name__)
+
+
+def source_revision() -> str:
+    directory = Path(__file__).parent
+    digest = sha256()
+    for path in sorted([*directory.glob("*.py"), *directory.glob("adapters/*.json")]):
+        digest.update(str(path.relative_to(directory)).encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+SERVICE_REVISION = source_revision()
+
+
+def revisions(
+    config: RunConfig,
+    benchmarks: Benchmarks,
+    local_model: Model | None,
+) -> dict[str, str]:
+    bench = benchmarks.load(config)
+    return {
+        "service": SERVICE_REVISION,
+        "benchmark": bench.revision,
+        "model": local_model.revision
+        if config.model_profile == "local" and local_model
+        else "scripted-development-v1",
+        "prompt": PROMPT_REVISION,
+        "adapter": manifest(config.workflow).version if config.arm == "A3" else "disabled",
+    }
+
+
+async def execute_run(
+    store: RunStore,
+    run: RunRecord,
+    benchmarks: Benchmarks,
+    local_model: Model | None,
+) -> None:
+    config = run.config
+    if revisions(config, benchmarks, local_model) != run.revisions:
+        raise ValueError("The saved run configuration no longer matches the service")
+    benchmark = benchmarks.load(config)
+    for example in benchmark.examples[: config.task_limit]:
+        model: Model
+        if config.model_profile == "local":
+            if local_model is None:
+                raise ValueError("The local model profile is unavailable")
+            model = local_model
+        else:
+            model = fixture_model(example.prepared, config)
+        task_id = example.prepared.task.task_id
+        trace_id = uuid4().hex
+        store.start_task(run.run_id, task_id, trace_id, model.revision)
+        execution = Execution(example.prepared, config, model, trace_id)
+        result, trace = await execute(execution)
+        result.score = score(example, result.candidate)
+        store.save(run.run_id, result, trace)
+
+
+async def worker(
+    store: RunStore,
+    wake: asyncio.Event,
+    benchmarks: Benchmarks,
+    local_model: Model | None,
+) -> None:
+    while True:
+        run = store.claim()
+        if run is None:
+            await wake.wait()
+            wake.clear()
+            continue
+        try:
+            await execute_run(store, run, benchmarks, local_model)
+        except Exception as exc:
+            logger.exception("Evaluation Run %s failed", run.run_id)
+            store.finish(run.run_id, "failed", f"Run could not complete ({type(exc).__name__})")
+        else:
+            store.finish(run.run_id, "completed")
+
+
+async def get_store(request: Request) -> RunStore:
+    store: RunStore = request.app.state.store
+    return store
+
+
+Store = Annotated[RunStore, Depends(get_store)]
+
+
+async def require_run(run_id: str, store: Store) -> RunRecord:
+    run = store.get(run_id)
+    if run is None:
+        raise HTTPException(404, "Evaluation Run not found")
+    return run
+
+
+ExistingRun = Annotated[RunRecord, Depends(require_run)]
+
+
+def create_app(
+    path: Path | None = None,
+    *,
+    model_transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
+    database = path or Path(os.environ.get("DAH_DATABASE", "data/runs.sqlite3"))
+
+    benchmark_dir = Path(os.environ.get("DAH_FINQA", "data/finqa"))
+    model_url = os.environ.get("DAH_MODEL_URL")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        database.parent.mkdir(parents=True, exist_ok=True)
+        async with httpx.AsyncClient(
+            transport=model_transport,
+            timeout=120,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            with database.with_suffix(database.suffix + ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                store = RunStore(database)
+                try:
+                    store.recover()
+                    benchmarks = Benchmarks(benchmark_dir)
+                    local_model = (
+                        OpenAIModel(
+                            model_url,
+                            os.environ.get("DAH_MODEL_NAME", "qwen3-4b"),
+                            os.environ.get("DAH_MODEL_REVISION", "local-unpinned"),
+                            client,
+                        )
+                        if model_url
+                        else None
+                    )
+                    wake = asyncio.Event()
+                    app.state.store = store
+                    app.state.wake = wake
+                    app.state.benchmarks = benchmarks
+                    app.state.local_model = local_model
+                    task = asyncio.create_task(worker(store, wake, benchmarks, local_model))
+                    try:
+                        yield
+                    finally:
+                        task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task
+                finally:
+                    store.close()
+
+    app = FastAPI(title="Domain-Adaptive Harness", lifespan=lifespan)
+
+    @app.post("/runs", status_code=202)
+    async def submit(config: RunConfig, store: Store, request: Request) -> RunRecord:
+        local_model: Model | None = request.app.state.local_model
+        benchmarks: Benchmarks = request.app.state.benchmarks
+        if config.model_profile == "local" and local_model is None:
+            raise HTTPException(422, "Configure a local model profile first")
+        if config.split == "heldout" and config.model_profile != "local":
+            raise HTTPException(422, "Held-out Evaluation Runs must use the local model")
+        if config.workflow == "fixture" and (config.split != "development" or config.arm != "A0"):
+            raise HTTPException(422, "The arithmetic fixture supports development A0")
+        try:
+            snapshot = revisions(config, benchmarks, local_model)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        run = store.submit(config, snapshot)
+        request.app.state.wake.set()
+        return run
+
+    @app.get("/runs/{run_id}")
+    async def status(run: ExistingRun) -> RunRecord:
+        return run
+
+    @app.get("/runs/{run_id}/results")
+    async def results(run: ExistingRun, store: Store) -> list[Result]:
+        return store.results(run.run_id)
+
+    @app.get("/runs/{run_id}/traces")
+    async def traces(run: ExistingRun, store: Store) -> list[TraceEvent]:
+        return store.traces(run.run_id)
+
+    return app

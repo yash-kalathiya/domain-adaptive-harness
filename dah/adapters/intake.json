@@ -1,0 +1,7 @@
+{
+  "version": "intake-1",
+  "tools": ["lookup_evidence", "firm_rule_gate"],
+  "skill": "Call firm_rule_gate and use its structured outcome in your final answer. Return the evidence and rule IDs exactly. A decline recommendation is lawyer-facing and requires review.",
+  "verifier": "inquiry-facts-and-firm-rule",
+  "policy": "lawyer-facing-recommendations"
+}

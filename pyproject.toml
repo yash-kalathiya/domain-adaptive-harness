@@ -1,0 +1,24 @@
+[project]
+name = "domain-adaptive-harness"
+version = "0.1.0"
+description = "Local agent harness evaluation for legal intake and financial QA"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "httpx>=0.28",
+    "langgraph>=1.2.25",
+    "pydantic>=2",
+    "uvicorn>=0.34",
+]
+
+[dependency-groups]
+comparison = [
+    "deepseek-harness-sdk==0.2.3a3",
+]
+dev = ["mypy>=1.15", "pytest>=8", "ruff>=0.11"]
+
+[tool.mypy]
+strict = true
+
+[tool.ruff]
+line-length = 100
