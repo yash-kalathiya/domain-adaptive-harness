@@ -74,3 +74,5 @@ uv run --locked ruff check dah scripts tests
 For local-model inference on Fedora, use host networking and override the service command to bind Uvicorn to `127.0.0.1`. Pass the local model environment variables to the container and use a separate SQLite file for each active service instance.
 
 The first pilot covers synthetic Intake Triage and a small FinQA subset with binary arithmetic. The evaluator keeps expected outcomes and gold programs outside the model request. Public benchmark records may have been seen in model pretraining.
+
+See the [Fedora milestone results](docs/milestone-results.md) for the selected harness, run IDs, scores, and comparison limits.

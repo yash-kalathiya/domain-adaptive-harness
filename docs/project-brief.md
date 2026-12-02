@@ -60,4 +60,10 @@ The initial harness selects a versioned domain adapter for each task, and the ad
 
 Workbook ownership: Yash leads serving, compute, and numerical verification. Jay Hitesh Vithlani leads the core, typed tool contracts, and integration. Anuradha Srivastav leads corpus, retrieval, and legal evidence. Alekya Gudise leads benchmark evaluation, metrics, and statistics. The paper, demos, reproducibility package, and Expo deliverables follow the core and evaluation milestones.
 
-Yash confirmed that this collaboration covers the whole project and that the first pilot runs on his Fedora machine. He asked us to proceed without planning around a deadline at this stage. The workbook milestone dates remain historical planning context. The design interview confirmed the initial workflows, API lifecycle, harness comparison, and benchmark isolation. GitHub ownership and visibility remain open.
+Yash confirmed that this collaboration covers the whole project and that the first pilot runs on his Fedora machine. He asked us to proceed without planning around a deadline at this stage. The workbook milestone dates remain historical planning context. The design interview confirmed the initial workflows, API lifecycle, harness comparison, and benchmark isolation.
+
+## Implementation status
+
+The first milestone now has a running single-worker HTTP service on Fedora with saved Evaluation Runs, a local Qwen3-4B tool-call round trip, and versioned Intake Triage and FinQA adapters. The in-house Python loop was selected after a matched development comparison with LangGraph. The DeepSeek SDK probe exposed the declared tools but did not match the model request protocol and settings. The provisional held-out runs scored A2 0/2 and A3 2/2 for Intake Triage, and 1/2 each for FinQA. See [the measured milestone report](milestone-results.md) for run IDs, uncertainty, and exclusions.
+
+The project tracker is the public `yash-kalathiya/domain-adaptive-harness` repository. Issue #1 holds the milestone spec.
