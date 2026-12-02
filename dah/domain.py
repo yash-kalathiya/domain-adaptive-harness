@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from fractions import Fraction
 from math import log
 from pathlib import Path
@@ -37,8 +37,10 @@ class Calculation(Arguments):
 
 
 class AdapterManifest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     version: str
-    tools: list[str]
+    tools: tuple[str, ...]
     skill: str
     verifier: str
     policy: str
@@ -82,10 +84,14 @@ class Gate:
     referral: str | None = None
 
 
+MANIFESTS = {
+    path.stem: AdapterManifest.model_validate_json(path.read_text())
+    for path in (Path(__file__).parent / "adapters").glob("*.json")
+}
+
+
 def manifest(domain: str) -> AdapterManifest:
-    return AdapterManifest.model_validate_json(
-        (Path(__file__).parent / "adapters" / (domain + ".json")).read_text()
-    )
+    return MANIFESTS[domain]
 
 
 def tokens(text: str) -> list[str]:
@@ -208,8 +214,8 @@ def finance_values(
     available: set[str],
 ) -> tuple[Evidence, Evidence]:
     lookup = {row.evidence_id: row for row in prepared.evidence if row.value is not None}
-    if len(evidence_ids) != 2 or set(evidence_ids) - available:
-        raise ValueError("Use exactly two available numeric evidence IDs")
+    if len(evidence_ids) != 2 or len(set(evidence_ids)) != 2 or set(evidence_ids) - available:
+        raise ValueError("Use two distinct available numeric evidence IDs")
     try:
         left, right = (lookup[key] for key in evidence_ids)
     except KeyError as exc:
@@ -241,8 +247,8 @@ def validate_operation(
         dates = re.search(
             r"\bfrom (?:the end of )?(20\d{2}) to (?:the end of )?(20\d{2})\b", question
         )
-        if dates and dates[1] in tokens(left.text) and dates[2] in tokens(right.text):
-            raise ValueError("Put the destination period first and the starting period second")
+        if dates and (dates[2] not in tokens(left.text) or dates[1] not in tokens(right.text)):
+            raise ValueError("Cite the destination period first and the starting period second")
 
 
 def calculate(
@@ -303,8 +309,11 @@ def verify(prepared: PreparedTask, candidate: Candidate, available: set[str]) ->
             expected = a / b
         else:
             expected = a / b - 1
-        actual = Fraction(candidate.answer)
-    except (ValueError, ZeroDivisionError) as exc:
+        number = Decimal(candidate.answer)
+        if not number.is_finite() or number.adjusted() > 19 or number.adjusted() < -100:
+            raise ValueError("Answer magnitude exceeds the pilot's numeric range")
+        actual = Fraction(number)
+    except (ValueError, ZeroDivisionError, DecimalException) as exc:
         return f"Use valid numeric evidence and a finite recomputable answer. {exc}"
     if candidate.unit != finance_unit(str(operation), left.unit):
         return "Include the arithmetic result unit and source scale"

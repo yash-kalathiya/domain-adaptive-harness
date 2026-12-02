@@ -37,6 +37,11 @@ def measure(client: httpx.Client, parameters: dict[str, Any]) -> dict[str, Any]:
     response = client.get(route + "/results")
     response.raise_for_status()
     results = response.json()
+    if job["status"] != "completed" or len(results) != parameters["task_limit"]:
+        raise RuntimeError(
+            f"{job['run_id']} ended as {job['status']} with {len(results)} results "
+            f"of {parameters['task_limit']} scheduled cases"
+        )
     response = client.get(route + "/traces")
     response.raise_for_status()
     traces = response.json()

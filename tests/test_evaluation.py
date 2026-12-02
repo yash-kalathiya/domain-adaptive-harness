@@ -158,3 +158,163 @@ async def test_finqa_reference_and_grader_do_not_enter_model_input(
     assert all(
         b"367412008" not in body and b"sentinel_program_83442" not in body for body in requests
     )
+
+
+def tool_reply(name: str, arguments: dict[str, object], count: int = 1) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": f"test-call-{index}",
+                                "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(arguments)},
+                            }
+                            for index in range(count)
+                        ],
+                    }
+                }
+            ]
+        },
+    )
+
+
+@pytest.mark.parametrize("harness", ["python", "langgraph"])
+async def test_invalid_tool_input_can_be_revised_to_a_verified_intake_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+) -> None:
+    monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:18181/v1")
+    replies = iter(
+        [
+            tool_reply("firm_rule_gate", {"unsupported_field": 7}),
+            reply({"answer": "accept", "evidence_ids": ["unavailable"]}),
+            reply({"answer": "escalate", "evidence_ids": ["fact-1"], "rule_ids": ["missing_fact"]}),
+        ]
+    )
+
+    def scripted(_: httpx.Request) -> httpx.Response:
+        return next(replies)
+
+    async with api(tmp_path / "runs.sqlite3", httpx.MockTransport(scripted)) as client:
+        response = await client.post(
+            "/runs",
+            json={
+                "workflow": "intake",
+                "arm": "A3",
+                "harness": harness,
+                "model_profile": "local",
+                "task_limit": 1,
+            },
+        )
+        run_id = response.json()["run_id"]
+        assert (await complete(client, run_id))["status"] == "completed"
+        (result,) = (await client.get(f"/runs/{run_id}/results")).json()
+        assert result["status"] == "escalated"
+        assert result["verification"] == "passed"
+        trace = (await client.get(f"/runs/{run_id}/traces")).json()
+        (rejected,) = [event for event in trace if event["kind"] == "tool"]
+        assert "error" in rejected["detail"]["output"]
+        assert rejected["detail"]["latency_ms"] >= 0
+
+
+@pytest.mark.parametrize("harness", ["python", "langgraph"])
+async def test_excessive_tool_batch_is_exhausted_before_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+) -> None:
+    monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:18181/v1")
+
+    def too_many(_: httpx.Request) -> httpx.Response:
+        return tool_reply("firm_rule_gate", {}, count=11)
+
+    async with api(tmp_path / "runs.sqlite3", httpx.MockTransport(too_many)) as client:
+        response = await client.post(
+            "/runs",
+            json={
+                "workflow": "intake",
+                "arm": "A3",
+                "harness": harness,
+                "model_profile": "local",
+                "task_limit": 1,
+            },
+        )
+        run_id = response.json()["run_id"]
+        assert (await complete(client, run_id))["status"] == "completed"
+        (result,) = (await client.get(f"/runs/{run_id}/results")).json()
+        assert result["status"] == "exhausted"
+        assert result["candidate"] is None
+        assert all(
+            event["kind"] != "tool" for event in (await client.get(f"/runs/{run_id}/traces")).json()
+        )
+
+
+async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:18181/v1")
+    monkeypatch.setenv("DAH_FINQA", str(tmp_path))
+    rows = [
+        {
+            "id": case,
+            "pre_text": [],
+            "post_text": [],
+            "table": [["metric", "new", "old"], ["Revenue", "80", "20"]],
+            "qa": {
+                "question": "What was the change in Revenue?",
+                "exe_ans": 367412008.0,
+                "program": "private_program_923151",
+                "gold_inds": {"table_1": "Revenue"},
+            },
+        }
+        for case in FINQA_IDS["heldout"]
+    ]
+    (tmp_path / "test.json").write_text(json.dumps(rows))
+    seen: list[bytes] = []
+    replies = iter(
+        [
+            tool_reply(
+                "calculate", {"operation": "subtract", "evidence_ids": ["cell-1-1", "cell-1-2"]}
+            ),
+            reply({"answer": "0"}),
+            reply(
+                {
+                    "answer": "60",
+                    "operation": "subtract",
+                    "unit": "number",
+                    "evidence_ids": ["cell-1-1", "cell-1-2"],
+                }
+            ),
+        ]
+    )
+
+    def scripted(request: httpx.Request) -> httpx.Response:
+        seen.append(request.content)
+        return next(replies)
+
+    async with api(tmp_path / "runs.sqlite3", httpx.MockTransport(scripted)) as client:
+        response = await client.post(
+            "/runs",
+            json={
+                "workflow": "finqa",
+                "split": "heldout",
+                "arm": "A3",
+                "model_profile": "local",
+                "task_limit": 1,
+            },
+        )
+        run_id = response.json()["run_id"]
+        assert (await complete(client, run_id))["status"] == "completed"
+        (result,) = (await client.get(f"/runs/{run_id}/results")).json()
+        assert result["candidate"]["answer"] == "60"
+        assert result["verification"] == "passed"
+        assert result["score"]["correct"] is False
+    assert b"Independent verification failed" in seen[-1]
+    assert all(b"367412008" not in body and b"private_program_923151" not in body for body in seen)

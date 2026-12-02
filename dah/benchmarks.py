@@ -45,7 +45,9 @@ def numeric(text: str) -> Decimal | None:
         answer = Decimal(value.removesuffix("%").strip())
     except InvalidOperation:
         return None
-    return (answer / 100 if value.endswith("%") else answer) if answer.is_finite() else None
+    if not answer.is_finite() or answer.copy_abs() >= Decimal("1e20"):
+        return None
+    return answer / 100 if value.endswith("%") else answer
 
 
 def score(example: Example, candidate: Candidate | None) -> Score:
@@ -61,13 +63,18 @@ def score(example: Example, candidate: Candidate | None) -> Score:
         actual, expected = numeric(candidate.answer), numeric(reference.answer)
         # FinQA's reference evaluator compares its published answers to five decimal places.
         correct = (
-            actual is not None
-            and expected is not None
-            and abs(actual) < Decimal("1e20")
-            and round(actual, 5) == round(expected, 5)
+            actual is not None and expected is not None and round(actual, 5) == round(expected, 5)
         )
     else:
         correct = candidate.answer.strip().casefold() == reference.answer.casefold()
+        if example.prepared.task.domain == "intake" and reference.answer == "decline":
+            profile = JSON_OBJECT.validate_python(example.prepared.task.inputs["firm_profile"])
+            correct = (
+                correct
+                and candidate.requires_review
+                and bool(candidate.reason and candidate.reason.strip())
+                and candidate.referral == profile["referral"]
+            )
     return Score(correct=correct, grounded=grounded)
 
 

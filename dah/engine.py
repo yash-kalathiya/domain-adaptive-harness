@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Callable
 from decimal import DecimalException
 from time import perf_counter
 from typing import TypedDict
@@ -18,7 +19,7 @@ STEP_LIMIT = 15
 TOOL_LIMIT = 10
 TIME_LIMIT = 120
 CONTEXT_BUDGET = 6500
-PROMPT_REVISION = "pilot-3"
+PROMPT_REVISION = "pilot-4"
 
 
 def initial_evidence(prepared: PreparedTask, config: RunConfig) -> list[Evidence]:
@@ -35,7 +36,14 @@ def initial_evidence(prepared: PreparedTask, config: RunConfig) -> list[Evidence
 
 
 class Execution:
-    def __init__(self, prepared: PreparedTask, config: RunConfig, model: Model, trace_id: str):
+    def __init__(
+        self,
+        prepared: PreparedTask,
+        config: RunConfig,
+        model: Model,
+        trace_id: str,
+        on_event: Callable[[TraceEvent], None] | None = None,
+    ):
         self.prepared = prepared
         self.config = config
         self.model = model
@@ -47,11 +55,13 @@ class Execution:
             backend=model.revision,
         )
         self.trace: list[TraceEvent] = []
+        self.on_event = on_event
         self.done = False
         self.steps = 0
         self.tool_calls = 0
         self.revisions = 0
         self.final_only = False
+        self.calculation: Candidate | None = None
         self.adapter = manifest(prepared.task.domain) if config.arm == "A3" else None
         evidence = initial_evidence(prepared, config)
         self.available = {row.evidence_id for row in evidence}
@@ -88,14 +98,15 @@ class Execution:
         )
 
     def event(self, kind: str, detail: dict[str, JsonValue]) -> None:
-        self.trace.append(
-            TraceEvent(
-                task_id=self.result.task_id,
-                trace_id=self.result.trace_id,
-                kind=kind,
-                detail=detail,
-            )
+        event = TraceEvent(
+            task_id=self.result.task_id,
+            trace_id=self.result.trace_id,
+            kind=kind,
+            detail=detail,
         )
+        self.trace.append(event)
+        if self.on_event:
+            self.on_event(event)
 
     def finish(self, status: Outcome, detail: str | None = None) -> None:
         self.done = True
@@ -110,6 +121,7 @@ class Execution:
         if self.adapter and self.revisions == 0:
             self.revisions += 1
             self.final_only = False
+            self.calculation = None
             self.messages.append(
                 Message(
                     role="user",
@@ -130,6 +142,7 @@ class Execution:
             return
         self.steps += 1
         start = perf_counter()
+        self.event("model_start", {"step": self.steps})
         try:
             required_tool = None
             if self.adapter and self.steps == 1:
@@ -173,6 +186,7 @@ class Execution:
                 return
             for call in reply.tool_calls:
                 self.tool_calls += 1
+                started = perf_counter()
                 name = call.function.name
                 tool = self.tools.get(name)
                 try:
@@ -183,7 +197,15 @@ class Execution:
                     output = tool.call(call.function.arguments)
                 except (ValueError, DecimalException) as exc:
                     output = {"error": str(exc)}
-                self.event("tool", {"name": name, "call_id": call.id, "output": output})
+                self.event(
+                    "tool",
+                    {
+                        "name": name,
+                        "call_id": call.id,
+                        "output": output,
+                        "latency_ms": round((perf_counter() - started) * 1000, 3),
+                    },
+                )
                 self.messages.append(
                     Message(role="tool", tool_call_id=call.id, content=json.dumps(output))
                 )
@@ -194,6 +216,8 @@ class Execution:
                     and "error" not in output
                 ):
                     self.final_only = True
+                    if name == "calculate":
+                        self.calculation = Candidate.model_validate(output)
             if self.final_only:
                 self.messages.append(
                     Message(
@@ -209,6 +233,15 @@ class Execution:
         except ValidationError:
             self.rejected("Return the structured JSON answer with the required fields")
             return
+        if self.calculation:
+            updates = {
+                key: getattr(self.calculation, key)
+                for key in ("evidence_ids", "operation", "unit")
+                if key not in candidate.model_fields_set
+            }
+            if updates:
+                candidate = candidate.model_copy(update=updates)
+                self.event("calculation_provenance", {"fields": list(updates)})
         if self.adapter:
             problem = verify(self.prepared, candidate, self.available)
             if problem:
@@ -219,6 +252,14 @@ class Execution:
         if self.prepared.task.domain == "intake":
             if candidate.answer not in {"accept", "decline", "escalate"}:
                 self.finish("unresolved", "Intake decision is outside the result contract")
+                return
+            if candidate.answer == "decline" and not (
+                candidate.reason
+                and candidate.reason.strip()
+                and candidate.referral
+                and candidate.referral.strip()
+            ):
+                self.finish("unresolved", "A decline recommendation requires a reason and referral")
                 return
             if candidate.answer in {"decline", "escalate"}:
                 candidate.requires_review = True

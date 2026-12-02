@@ -4,6 +4,7 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated
@@ -73,9 +74,36 @@ async def execute_run(
         task_id = example.prepared.task.task_id
         trace_id = uuid4().hex
         store.start_task(run.run_id, task_id, trace_id, model.revision)
-        execution = Execution(example.prepared, config, model, trace_id)
-        result, trace = await execute(execution)
-        result.score = score(example, result.candidate)
+        trace = []
+        try:
+            execution = Execution(
+                example.prepared,
+                config,
+                model,
+                trace_id,
+                partial(store.append, run.run_id),
+            )
+            trace = execution.trace
+            result, trace = await execute(execution)
+            result.score = score(example, result.candidate)
+        except Exception as exc:
+            logger.exception("Task %s failed during Evaluation Run %s", task_id, run.run_id)
+            detail = f"Task could not complete ({type(exc).__name__})"
+            trace.append(
+                TraceEvent(
+                    task_id=task_id,
+                    trace_id=trace_id,
+                    kind="infrastructure_error",
+                    detail={"message": detail},
+                )
+            )
+            result = Result(
+                task_id=task_id,
+                trace_id=trace_id,
+                status="error",
+                backend=model.revision,
+                detail=detail,
+            )
         store.save(run.run_id, result, trace)
 
 

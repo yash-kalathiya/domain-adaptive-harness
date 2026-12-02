@@ -28,6 +28,10 @@ class RunStore:
                 trace TEXT NOT NULL,
                 PRIMARY KEY (run_id, task_id)
             );
+            CREATE TABLE IF NOT EXISTS active_events (
+                run_id TEXT NOT NULL REFERENCES runs(run_id),
+                event TEXT NOT NULL
+            );
         """)
 
     def close(self) -> None:
@@ -75,6 +79,7 @@ class RunStore:
                 (run_id, result.task_id, result.model_dump_json(), TRACE_LIST.dump_json(trace)),
             )
             self.db.execute("UPDATE runs SET active=NULL WHERE run_id=?", (run_id,))
+            self.db.execute("DELETE FROM active_events WHERE run_id=?", (run_id,))
             self.db.commit()
         except BaseException:
             self.db.rollback()
@@ -87,7 +92,16 @@ class RunStore:
             if active:
                 result = Result.model_validate_json(active)
                 result.detail = "Service stopped during task execution"
-                self.save(run_id, result, [])
+                trace = self.active_trace(run_id)
+                trace.append(
+                    TraceEvent(
+                        task_id=result.task_id,
+                        trace_id=result.trace_id,
+                        kind="terminal",
+                        detail={"status": "interrupted", "detail": result.detail},
+                    )
+                )
+                self.save(run_id, result, trace)
             self.finish(run_id, "interrupted", "Service stopped before the run completed")
 
     def results(self, run_id: str) -> list[Result]:
@@ -100,4 +114,15 @@ class RunStore:
         rows = self.db.execute(
             "SELECT trace FROM artifacts WHERE run_id=? ORDER BY rowid", (run_id,)
         )
-        return [event for row in rows for event in TRACE_LIST.validate_json(row[0])]
+        return [
+            event for row in rows for event in TRACE_LIST.validate_json(row[0])
+        ] + self.active_trace(run_id)
+
+    def append(self, run_id: str, event: TraceEvent) -> None:
+        self.db.execute("INSERT INTO active_events VALUES (?,?)", (run_id, event.model_dump_json()))
+
+    def active_trace(self, run_id: str) -> list[TraceEvent]:
+        rows = self.db.execute(
+            "SELECT event FROM active_events WHERE run_id=? ORDER BY rowid", (run_id,)
+        )
+        return [TraceEvent.model_validate_json(row[0]) for row in rows]
