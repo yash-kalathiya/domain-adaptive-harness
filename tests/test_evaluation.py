@@ -10,6 +10,7 @@ from conftest import complete
 
 from dah.api import create_app
 from dah.benchmarks import FINQA_IDS
+from dah.contracts import Candidate
 
 pytestmark = pytest.mark.anyio
 
@@ -283,6 +284,7 @@ async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
             tool_reply(
                 "calculate", {"operation": "subtract", "evidence_ids": ["cell-1-1", "cell-1-2"]}
             ),
+            reply({"answer": 0}),
             reply({"answer": "0"}),
             reply(
                 {
@@ -316,6 +318,15 @@ async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
         assert result["candidate"]["answer"] == "60"
         assert result["verification"] == "passed"
         assert result["score"]["correct"] is False
+        trace = (await client.get(f"/runs/{run_id}/traces")).json()
+        assert [
+            event["kind"] for event in trace if event["kind"] in {"format_retry", "verification"}
+        ] == [
+            "format_retry",
+            "verification",
+            "verification",
+        ]
+    assert len(seen) == 4
     assert b"Independent verification failed" in seen[-1]
     assert all(b"367412008" not in body and b"private_program_923151" not in body for body in seen)
 
@@ -339,6 +350,8 @@ async def test_tool_arms_share_one_json_only_format_retry(
                 return tool_reply("firm_rule_gate", {})
             return tool_reply("lookup_evidence", {"query": "jurisdiction"})
         if len(requests) == 2 or not recovers:
+            if arm == "A2":
+                return reply({"answer": "escalate", "rule_ids": [4]})
             return httpx.Response(200, json=malformed)
         assert len(requests) == 3
         return reply(
@@ -368,4 +381,7 @@ async def test_tool_arms_share_one_json_only_format_retry(
     assert ("tools" in requests[1]) is (arm == "A2")
     assert "tools" not in requests[2]
     assert "tool_choice" not in requests[2]
-    assert requests[2]["response_format"] == {"type": "json_object"}
+    assert requests[2]["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "candidate", "schema": Candidate.model_json_schema()},
+    }

@@ -20,6 +20,7 @@ TOOL_LIMIT = 10
 TIME_LIMIT = 120
 CONTEXT_BUDGET = 6500
 PROMPT_REVISION = "pilot-5"
+CANDIDATE_SCHEMA = JSON_OBJECT.validate_python(Candidate.model_json_schema())
 
 
 def initial_evidence(prepared: PreparedTask, config: RunConfig) -> list[Evidence]:
@@ -154,6 +155,7 @@ class Execution:
                 schemas,
                 self.config,
                 required_tool=required_tool,
+                response_schema=CANDIDATE_SCHEMA if self.format_retried and not schemas else None,
             )
         except (httpx.HTTPError, ValueError) as exc:
             self.event("model", {"step": self.steps, "error": type(exc).__name__})
@@ -238,7 +240,9 @@ class Execution:
                 self.final_only = True
                 self.event("format_retry", {"step": self.steps, "reason": reason})
                 self.messages.append(
-                    Message(role="user", content=f"{reason}. Return only the JSON object.")
+                    Message(
+                        role="user", content=f"{reason}. Return only the corrected JSON object."
+                    )
                 )
             else:
                 self.finish("unresolved", reason)

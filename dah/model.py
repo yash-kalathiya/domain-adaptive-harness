@@ -53,6 +53,7 @@ class Model(Protocol):
         *,
         max_tokens: int = 1024,
         required_tool: str | None = None,
+        response_schema: dict[str, JsonValue] | None = None,
     ) -> Completion: ...
 
 
@@ -80,6 +81,7 @@ class OpenAIModel:
         *,
         max_tokens: int = 1024,
         required_tool: str | None = None,
+        response_schema: dict[str, JsonValue] | None = None,
     ) -> Completion:
         body = {
             "model": self.name,
@@ -95,6 +97,11 @@ class OpenAIModel:
                 body["tool_choice"] = "required"
             elif required_tool:
                 body["tool_choice"] = {"type": "function", "function": {"name": required_tool}}
+        elif response_schema is not None:
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "candidate", "schema": response_schema},
+            }
         else:
             body["response_format"] = {"type": "json_object"}
         response = await self.client.post(self.url, json=body)
@@ -116,6 +123,7 @@ class ScriptedModel:
         *,
         max_tokens: int = 1024,
         required_tool: str | None = None,
+        response_schema: dict[str, JsonValue] | None = None,
     ) -> Completion:
         reply = next(self.replies, None)
         if reply is None:
