@@ -1,6 +1,7 @@
 import asyncio
 import json
 from pathlib import Path
+from threading import Event
 
 import httpx
 import pytest
@@ -201,3 +202,33 @@ async def test_deepseek_timeout_finishes_run(
     assert result["detail"] == "Task deadline exceeded"
     assert result["candidate"] is None
     assert [event["kind"] for event in trace].count("terminal") == 1
+
+
+async def test_deepseek_closes_a_run_that_starts_during_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:18181/v1")
+    monkeypatch.setattr("dah.engine.TIME_LIMIT", 1)
+    closed = Event()
+    lifecycle: list[str] = []
+
+    class DelayedSDK:
+        def start_session(self) -> "DelayedSDK":
+            return self
+
+        def run(self, prompt: str) -> None:
+            assert closed.wait(timeout=5)
+            lifecycle.append("reopened")
+
+        def close(self) -> None:
+            lifecycle.append("closed")
+            closed.set()
+
+    monkeypatch.setattr("dah.deepseek.create_sdk", lambda *args: DelayedSDK())
+    transport = httpx.MockTransport(lambda request: pytest.fail("Unexpected model request"))
+    async with api(tmp_path / "runs.sqlite3", transport) as client:
+        run_id = await run_deepseek(client)
+        (result,) = (await client.get(f"/runs/{run_id}/results")).json()
+
+    assert result["status"] == "exhausted"
+    assert lifecycle == ["closed", "reopened", "closed"]

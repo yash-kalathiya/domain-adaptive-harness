@@ -367,10 +367,14 @@ async def execute_deepseek(execution: Execution, time_limit: float) -> None:
                     # Startup may still be creating the subprocess when cancellation arrives.
                     with suppress(Exception):
                         await sdk_start
+                run_in_progress = sdk_run is not None and not sdk_run.done()
                 await asyncio.to_thread(sdk.close)
                 if sdk_run is not None:
                     with suppress(Exception):
                         await sdk_run
+                if run_in_progress:
+                    # A queued Session.run can restart the SDK after the first close.
+                    await asyncio.to_thread(sdk.close)
             finally:
                 server.should_exit = True
                 await server_task
