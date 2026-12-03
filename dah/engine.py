@@ -12,7 +12,17 @@ from langsmith import tracing_context
 from pydantic import JsonValue, ValidationError
 
 from dah.contracts import Candidate, Evidence, Outcome, Result, RunConfig, TraceEvent
-from dah.domain import JSON_OBJECT, PreparedTask, manifest, prompt, retrieve, tool_registry, verify
+from dah.domain import (
+    JSON_OBJECT,
+    PreparedTask,
+    finance_tokens,
+    manifest,
+    prompt,
+    retrieve,
+    tokens,
+    tool_registry,
+    verify,
+)
 from dah.model import Choice, Completion, Message, Model
 
 STEP_LIMIT = 15
@@ -32,9 +42,13 @@ def context_size(messages: list[Message], schemas: list[dict[str, JsonValue]]) -
     ) + len(json.dumps(schemas).encode())
 
 
-def initial_evidence(prepared: PreparedTask, config: RunConfig) -> list[Evidence]:
+def initial_evidence(
+    prepared: PreparedTask, config: RunConfig, tokenize: Callable[[str], list[str]]
+) -> list[Evidence]:
     if config.arm != "A0":
-        return retrieve(prepared.evidence, str(prepared.task.inputs["question"]))
+        return retrieve(
+            prepared.evidence, str(prepared.task.inputs["question"]), tokenize=tokenize
+        )
     evidence = []
     size = 0
     for item in prepared.evidence:
@@ -74,7 +88,8 @@ class Execution:
         self.final_only = False
         self.calculation: Candidate | None = None
         self.adapter = manifest(prepared.task.domain) if config.arm == "A3" else None
-        evidence = initial_evidence(prepared, config)
+        tokenize = finance_tokens if self.adapter and prepared.task.domain == "finqa" else tokens
+        evidence = initial_evidence(prepared, config, tokenize)
         self.available = {row.evidence_id for row in evidence}
         if prepared.task.domain == "intake":
             self.available.update(row.evidence_id for row in prepared.evidence)
@@ -84,7 +99,7 @@ class Execution:
             if self.adapter
             else (("lookup_evidence",) if config.arm == "A2" else ())
         )
-        self.tools = tool_registry(prepared, names, self.available)
+        self.tools = tool_registry(prepared, names, self.available, tokenize=tokenize)
         self.schemas = [tool.schema() for tool in self.tools.values()]
         self.messages = [
             Message(

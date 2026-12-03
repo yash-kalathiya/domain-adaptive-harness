@@ -1,5 +1,5 @@
 {
-  "version": "finqa-2",
+  "version": "finqa-3",
   "tools": ["lookup_evidence", "calculate"],
   "skill": "Find two numeric source IDs and call calculate. An absolute change uses subtract: later value first, earlier value second. Use percent_change only if asked for a percent or rate. Use the calculation result, evidence IDs in operand order, operation, and unit in the final JSON.",
   "verifier": "independent-rational-recomputation",
