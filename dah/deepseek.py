@@ -215,8 +215,12 @@ def boundary(
         try:
             response = await model.send(effective)
         except (httpx.HTTPError, ValueError) as exc:
+            if execution.done:
+                return Response(status_code=400)
             execution.event("model", {"step": execution.steps, "error": type(exc).__name__})
             execution.finish("error", "Model endpoint error or malformed response")
+            return Response(status_code=400)
+        if execution.done:
             return Response(status_code=400)
         choice = execution.record_model(response, started)
         calls = choice.message.tool_calls or []
@@ -355,15 +359,16 @@ async def execute_deepseek(execution: Execution, time_limit: float) -> None:
                         break
                     execution.accept_candidate(outcome.final_response)
         except TimeoutError:
-            execution.finish("exhausted", "Task deadline exceeded")
+            if not execution.done:
+                execution.finish("exhausted", "Task deadline exceeded")
         finally:
             try:
-                if sdk_start is not None and not sdk_start.done():
+                if sdk_start is not None:
                     # Startup may still be creating the subprocess when cancellation arrives.
                     with suppress(Exception):
                         await sdk_start
                 await asyncio.to_thread(sdk.close)
-                if sdk_run is not None and not sdk_run.done():
+                if sdk_run is not None:
                     with suppress(Exception):
                         await sdk_run
             finally:
