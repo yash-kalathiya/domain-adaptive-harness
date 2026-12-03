@@ -1,7 +1,7 @@
 import json
 
 from dah.contracts import Candidate, RunConfig
-from dah.domain import PreparedTask
+from dah.domain import PreparedTask, firm_gate
 from dah.model import FunctionCall, Message, ScriptedModel, ToolCall
 
 
@@ -11,20 +11,15 @@ def fixture_model(prepared: PreparedTask, config: RunConfig) -> ScriptedModel:
         candidate = Candidate(answer="5")
         tool = None
     elif domain == "intake":
-        if prepared.task.task_id == "intake-dev-001":
-            candidate = Candidate(
-                answer="escalate",
-                rule_ids=["missing_fact"],
-                evidence_ids=["fact-1"],
-                reason="Practice area or jurisdiction is missing",
-                requires_review=True,
-            )
-        else:
-            candidate = Candidate(
-                answer="accept",
-                rule_ids=["firm_fit"],
-                evidence_ids=["fact-1", "fact-2", "fact-3"],
-            )
+        gate = firm_gate(prepared)
+        candidate = Candidate(
+            answer=gate.decision,
+            rule_ids=[gate.rule],
+            evidence_ids=list(gate.facts),
+            reason=gate.reason if gate.decision != "accept" else None,
+            referral=gate.referral,
+            requires_review=gate.decision != "accept",
+        )
         tool = FunctionCall(name="firm_rule_gate", arguments="{}")
     else:
         candidate = Candidate(

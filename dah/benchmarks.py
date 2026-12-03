@@ -83,10 +83,16 @@ PROFILE = {
     "jurisdiction": "california",
     "referral": "Synthetic legal aid referral desk",
 }
+INTAKE_DEVELOPMENT_REVISION = "intake-development-2"
 
 
 def legal_case(
-    task_id: str, fragments: tuple[str, ...], answer: str, required: tuple[int, ...]
+    task_id: str,
+    fragments: tuple[str, ...],
+    answer: str,
+    required: tuple[int, ...],
+    *,
+    profile: dict[str, str] = PROFILE,
 ) -> Example:
     evidence = tuple(
         Evidence(evidence_id=f"fact-{i}", text=text) for i, text in enumerate(fragments, 1)
@@ -101,7 +107,7 @@ def legal_case(
                     {
                         "question": "Recommend a decision under the supplied firm rules.",
                         "inquiry": list(fragments),
-                        "firm_profile": PROFILE,
+                        "firm_profile": profile,
                         "rules": [
                             "Decline with human review for a confirmed conflict.",
                             "Escalate if practice area or jurisdiction is missing.",
@@ -115,6 +121,84 @@ def legal_case(
             evidence,
         ),
         Reference(answer, tuple(frozenset({f"fact-{i}"}) for i in required)),
+    )
+
+
+def intake_development_cases() -> tuple[Example, ...]:
+    return (
+        legal_case("intake-dev-001", ("This is a housing matter.",), "escalate", (1,)),
+        legal_case(
+            "intake-dev-002",
+            ("This is a housing matter.", "I live in California.", "No conflict reported."),
+            "accept",
+            (1, 2, 3),
+        ),
+        legal_case(
+            "intake-dev-003",
+            ("This is an employment matter.", "The workplace is in Oregon.", "Conflict confirmed."),
+            "decline",
+            (3,),
+            profile={
+                "area": "employment",
+                "jurisdiction": "oregon",
+                "referral": "Oregon worker assistance desk",
+            },
+        ),
+        legal_case(
+            "intake-dev-004",
+            ("I live in California.", "No conflict reported."),
+            "escalate",
+            (1,),
+            profile={
+                "area": "family",
+                "jurisdiction": "california",
+                "referral": "Family support referral desk",
+            },
+        ),
+        legal_case(
+            "intake-dev-005",
+            ("This is a consumer matter.", "No conflict reported."),
+            "escalate",
+            (1,),
+            profile={
+                "area": "consumer",
+                "jurisdiction": "nevada",
+                "referral": "Consumer assistance referral desk",
+            },
+        ),
+        legal_case(
+            "intake-dev-006",
+            ("This is a housing matter.", "The property is in Oregon.", "No conflict reported."),
+            "decline",
+            (2,),
+            profile={
+                "area": "housing",
+                "jurisdiction": "california",
+                "referral": "Housing referral desk",
+            },
+        ),
+        legal_case(
+            "intake-dev-007",
+            ("This is an employment matter.", "The workplace is in Nevada."),
+            "escalate",
+            (1, 2),
+            profile={
+                "area": "employment",
+                "jurisdiction": "nevada",
+                "referral": "Nevada worker assistance desk",
+            },
+        ),
+        legal_case(
+            "intake-dev-008",
+            ("This is a family matter.", "I live in California.", "No conflict reported."),
+            "decline",
+            (1,),
+            profile={
+                "area": "consumer",
+                "jurisdiction": "california",
+                "referral": "Consumer assistance referral desk",
+            },
+        ),
     )
 
 
@@ -272,22 +356,7 @@ class Benchmarks:
                 raise ValueError("Install the pinned FinQA data before submitting this split")
             return self.finqa[config.split]
         if config.split == "development":
-            return Benchmark(
-                "intake-development-1",
-                (
-                    legal_case("intake-dev-001", ("This is a housing matter.",), "escalate", (1,)),
-                    legal_case(
-                        "intake-dev-002",
-                        (
-                            "This is a housing matter.",
-                            "I live in California.",
-                            "No conflict reported.",
-                        ),
-                        "accept",
-                        (1, 2, 3),
-                    ),
-                ),
-            )
+            return Benchmark(INTAKE_DEVELOPMENT_REVISION, intake_development_cases())
         return Benchmark(
             "intake-heldout-1",
             (
