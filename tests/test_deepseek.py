@@ -9,7 +9,7 @@ from test_evaluation import api, reply
 pytestmark = pytest.mark.anyio
 
 
-async def run_deepseek(client: httpx.AsyncClient, **settings: object) -> str:
+async def submit_deepseek(client: httpx.AsyncClient) -> str:
     response = await client.post(
         "/runs",
         json={
@@ -17,14 +17,22 @@ async def run_deepseek(client: httpx.AsyncClient, **settings: object) -> str:
             "harness": "deepseek",
             "model_profile": "local",
             "task_limit": 1,
-            **settings,
         },
     )
     assert response.status_code == 202
     run_id: str = response.json()["run_id"]
+    return run_id
+
+
+async def wait_for_run(client: httpx.AsyncClient, run_id: str) -> None:
     async with asyncio.timeout(25):
         while (await client.get(f"/runs/{run_id}")).json()["status"] in {"queued", "running"}:
             await asyncio.sleep(0.02)
+
+
+async def run_deepseek(client: httpx.AsyncClient) -> str:
+    run_id = await submit_deepseek(client)
+    await wait_for_run(client, run_id)
     return run_id
 
 
@@ -85,7 +93,9 @@ async def test_deepseek_run_uses_the_intake_policy_tool(
         "type": "function",
         "function": {"name": "firm_rule_gate"},
     }
-    assert any(event["kind"] == "provider_request" for event in traces)
+    provider_requests = [event["detail"] for event in traces if event["kind"] == "provider_request"]
+    assert [event["effective"] for event in provider_requests] == requests
+    assert provider_requests[0]["provider"]["seed"] is None
 
 
 @pytest.mark.parametrize("correct_after_revision", [True, False])
@@ -95,10 +105,16 @@ async def test_deepseek_releases_only_verified_candidates(
     monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:18181/v1")
     requests: list[bytes] = []
 
-    def answer(request: httpx.Request) -> httpx.Response:
+    revision_started = asyncio.Event()
+    allow_revision = asyncio.Event()
+
+    async def answer(request: httpx.Request) -> httpx.Response:
         requests.append(request.content)
         if len(requests) == 1:
             return policy_call()
+        if len(requests) == 3:
+            revision_started.set()
+            await allow_revision.wait()
         if len(requests) == 3 and correct_after_revision:
             return reply(
                 {
@@ -110,7 +126,14 @@ async def test_deepseek_releases_only_verified_candidates(
         return reply({"answer": "accept"})
 
     async with api(tmp_path / "runs.sqlite3", httpx.MockTransport(answer)) as client:
-        run_id = await run_deepseek(client)
+        run_id = await submit_deepseek(client)
+        async with asyncio.timeout(15):
+            await revision_started.wait()
+        try:
+            assert (await client.get(f"/runs/{run_id}/results")).json() == []
+        finally:
+            allow_revision.set()
+        await wait_for_run(client, run_id)
         (result,) = (await client.get(f"/runs/{run_id}/results")).json()
         trace = (await client.get(f"/runs/{run_id}/traces")).json()
 
