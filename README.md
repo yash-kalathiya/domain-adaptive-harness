@@ -86,7 +86,8 @@ uv run --locked --group comparison python -m scripts.run_study deepseek-comparis
 The API accepts `harness: "deepseek"` for local A2 and A3 development runs.
 The comparison uses the first Intake Triage and FinQA development cases.
 Retrieve the saved provider, model, tool, and verification trace by run ID.
-Python remains the default.
+See the [Fedora comparison results](docs/deepseek-results.md) for the run IDs,
+effective request differences, and the recommendation to keep Python as the default.
 
 ## Container and checks
 
