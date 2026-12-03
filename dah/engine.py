@@ -3,7 +3,7 @@ import json
 from collections.abc import Callable
 from decimal import DecimalException
 from time import perf_counter
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import httpx
 from langgraph.graph import END, START, StateGraph
@@ -19,8 +19,7 @@ STEP_LIMIT = 15
 TOOL_LIMIT = 10
 TIME_LIMIT = 120
 CONTEXT_BUDGET = 6500
-PROMPT_REVISION = "pilot-5"
-CANDIDATE_SCHEMA = JSON_OBJECT.validate_python(Candidate.model_json_schema())
+PROMPT_REVISION = "pilot-6"
 
 
 def initial_evidence(prepared: PreparedTask, config: RunConfig) -> list[Evidence]:
@@ -61,7 +60,7 @@ class Execution:
         self.steps = 0
         self.tool_calls = 0
         self.revisions = 0
-        self.format_retried = False
+        self.format_retry: Literal["available", "pending", "used"] = "available"
         self.final_only = False
         self.calculation: Candidate | None = None
         self.adapter = manifest(prepared.task.domain) if config.arm == "A3" else None
@@ -150,12 +149,15 @@ class Execution:
             if self.adapter and self.steps == 1:
                 required_tool = "firm_rule_gate" if self.prepared.task.domain == "intake" else "any"
             schemas = [] if self.final_only else self.schemas
+            require_candidate_schema = self.format_retry == "pending"
+            if require_candidate_schema:
+                self.format_retry = "used"
             response = await self.model.complete(
                 self.messages,
                 schemas,
                 self.config,
                 required_tool=required_tool,
-                response_schema=CANDIDATE_SCHEMA if self.format_retried and not schemas else None,
+                require_candidate_schema=require_candidate_schema,
             )
         except (httpx.HTTPError, ValueError) as exc:
             self.event("model", {"step": self.steps, "error": type(exc).__name__})
@@ -235,8 +237,8 @@ class Execution:
             candidate = Candidate.model_validate_json(reply.content or "")
         except ValidationError:
             reason = "Return the structured JSON answer with the required fields"
-            if self.config.arm in {"A2", "A3"} and not self.format_retried:
-                self.format_retried = True
+            if self.config.arm in {"A2", "A3"} and self.format_retry == "available":
+                self.format_retry = "pending"
                 self.final_only = True
                 self.event("format_retry", {"step": self.steps, "reason": reason})
                 self.messages.append(
@@ -244,6 +246,8 @@ class Execution:
                         role="user", content=f"{reason}. Return only the corrected JSON object."
                     )
                 )
+            elif self.config.arm in {"A0", "A1"}:
+                self.rejected(reason)
             else:
                 self.finish("unresolved", reason)
             return

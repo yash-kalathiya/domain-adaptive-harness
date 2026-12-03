@@ -286,6 +286,9 @@ async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
             ),
             reply({"answer": 0}),
             reply({"answer": "0"}),
+            tool_reply(
+                "calculate", {"operation": "subtract", "evidence_ids": ["cell-1-1", "cell-1-2"]}
+            ),
             reply(
                 {
                     "answer": "60",
@@ -326,8 +329,15 @@ async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
             "verification",
             "verification",
         ]
-    assert len(seen) == 4
-    assert b"Independent verification failed" in seen[-1]
+    assert len(seen) == 5
+    assert b"Independent verification failed" in seen[-2]
+    assert [json.loads(body).get("response_format", {}).get("type") for body in seen] == [
+        None,
+        "json_object",
+        "json_schema",
+        None,
+        "json_object",
+    ]
     assert all(b"367412008" not in body and b"private_program_923151" not in body for body in seen)
 
 
@@ -385,3 +395,37 @@ async def test_tool_arms_share_one_json_only_format_retry(
         "type": "json_schema",
         "json_schema": {"name": "candidate", "schema": Candidate.model_json_schema()},
     }
+
+
+@pytest.mark.parametrize("arm", ["A0", "A1"])
+async def test_baseline_records_invalid_candidate_in_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arm: str
+) -> None:
+    monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:18181/v1")
+    requests: list[httpx.Request] = []
+
+    def malformed(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return reply({"answer": 4})
+
+    async with api(tmp_path / "runs.sqlite3", httpx.MockTransport(malformed)) as client:
+        response = await client.post(
+            "/runs",
+            json={"workflow": "intake", "arm": arm, "model_profile": "local", "task_limit": 1},
+        )
+        assert response.status_code == 202
+        run_id = response.json()["run_id"]
+        assert (await complete(client, run_id))["status"] == "completed"
+        (result,) = (await client.get(f"/runs/{run_id}/results")).json()
+        assert result["status"] == "unresolved"
+        assert result["verification"] == "not_applied"
+        assert result["candidate"] is None
+        trace = (await client.get(f"/runs/{run_id}/traces")).json()
+        (verification,) = [event for event in trace if event["kind"] == "verification"]
+        assert verification["detail"] == {
+            "passed": False,
+            "reason": "Return the structured JSON answer with the required fields",
+        }
+        assert all(event["kind"] != "format_retry" for event in trace)
+
+    assert len(requests) == 1
