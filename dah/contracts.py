@@ -2,6 +2,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+BENCHMARK_REVISION_HEADER = "X-DAH-Benchmark-Revision"
+MODEL_REVISION_HEADER = "X-DAH-Model-Revision"
+
 Workflow = Literal["fixture", "intake", "finqa"]
 Arm = Literal["A0", "A1", "A2", "A3"]
 Harness = Literal["python", "langgraph", "deepseek"]

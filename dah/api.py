@@ -12,10 +12,17 @@ from typing import Annotated
 from uuid import uuid4
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 
 from dah.benchmarks import Benchmarks, score
-from dah.contracts import Result, RunConfig, RunRecord, TraceEvent
+from dah.contracts import (
+    BENCHMARK_REVISION_HEADER,
+    MODEL_REVISION_HEADER,
+    Result,
+    RunConfig,
+    RunRecord,
+    TraceEvent,
+)
 from dah.domain import manifest
 from dah.engine import PROMPT_REVISION, Execution, execute
 from dah.model import Model, OpenAIModel
@@ -211,7 +218,13 @@ def create_app(
     app = FastAPI(title="Domain-Adaptive Harness", lifespan=lifespan)
 
     @app.post("/runs", status_code=202)
-    async def submit(config: RunConfig, store: Store, request: Request) -> RunRecord:
+    async def submit(
+        config: RunConfig,
+        store: Store,
+        request: Request,
+        expected_benchmark: Annotated[str | None, Header(alias=BENCHMARK_REVISION_HEADER)] = None,
+        expected_model: Annotated[str | None, Header(alias=MODEL_REVISION_HEADER)] = None,
+    ) -> RunRecord:
         local_model: Model | None = request.app.state.local_model
         benchmarks: Benchmarks = request.app.state.benchmarks
         if config.model_profile == "local" and local_model is None:
@@ -230,6 +243,9 @@ def create_app(
             snapshot = revisions(config, benchmarks, local_model)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        for name, expected in (("benchmark", expected_benchmark), ("model", expected_model)):
+            if expected is not None and snapshot[name] != expected:
+                raise HTTPException(412, f"Configured {name} revision does not match the request")
         run = store.submit(config, snapshot)
         request.app.state.wake.set()
         return run

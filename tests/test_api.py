@@ -29,3 +29,23 @@ async def test_invalid_parameters_and_unknown_run_return_actionable_status(tmp_p
         rejected = await client.post("/runs", json={"workflow": "fixture", "task_limit": 0})
         assert rejected.status_code == 422
         assert (await client.get("/runs/missing")).status_code == 404
+
+
+async def test_submission_checks_expected_evaluation_revisions(tmp_path: Path) -> None:
+    request = {"workflow": "fixture", "arm": "A0"}
+    async with connect(tmp_path / "runs.sqlite3") as client:
+        for header in ("X-DAH-Benchmark-Revision", "X-DAH-Model-Revision"):
+            stale = await client.post("/runs", json=request, headers={header: "stale"})
+            assert stale.status_code == 412, stale.text
+            assert "run_id" not in stale.json()
+
+        matched = await client.post(
+            "/runs",
+            json=request,
+            headers={
+                "X-DAH-Benchmark-Revision": "fixture-1",
+                "X-DAH-Model-Revision": "scripted-development-v1",
+            },
+        )
+        assert matched.status_code == 202, matched.text
+        assert (await complete(client, matched.json()["run_id"]))["status"] == "completed"
