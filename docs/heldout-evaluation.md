@@ -51,5 +51,25 @@ with incomplete citations. Six independently written Intake references
 agreed with the rule gate and scorer. The HTTP regression submits two
 identical model-facing cases per workflow with different evaluator
 references. Their received scores differ while the captured prompts and tool
-round trips are identical. The FinQA sentinel answer and program appear in
-neither model requests nor execution traces.
+round trips are identical. This also covers A3 verifier rejection and revision.
+The FinQA sentinel answer and program appear in neither model requests nor
+execution traces. The service rejects Intake inquiries reused from the
+development or earlier pilot sets.
+
+## Run the paired study
+
+Start the local model and API using the [Fedora instructions](../README.md#run-against-fedora-inference)
+and the frozen manifest above. Use the same application revision for all four
+runs. The held-out comparisons use Python, seed 42, temperature 0, the 1,024-token
+output cap, up to 15 model calls and 10 tool calls, a 6,500-byte request context
+budget, and a 120-second task deadline. The service records the build, prompt,
+and adapter revisions. The runner checks the pinned model and manifest before
+queueing each run and rejects mismatched snapshots or task IDs.
+
+```sh
+manifest_digest=$(sha256sum "$DAH_HELDOUT_MANIFEST" | cut -d' ' -f1)
+uv run --locked python -m scripts.run_study paired --cases 6 \
+  --benchmark-revision "heldout-v2:$manifest_digest" \
+  --model-revision "$DAH_MODEL_REVISION" \
+  --output data/python-paired.json
+```
