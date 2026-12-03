@@ -19,7 +19,8 @@ STEP_LIMIT = 15
 TOOL_LIMIT = 10
 TIME_LIMIT = 120
 CONTEXT_BUDGET = 6500
-PROMPT_REVISION = "pilot-4"
+PROMPT_REVISION = "pilot-5"
+CANDIDATE_SCHEMA = JSON_OBJECT.validate_python(Candidate.model_json_schema())
 
 
 def initial_evidence(prepared: PreparedTask, config: RunConfig) -> list[Evidence]:
@@ -60,6 +61,7 @@ class Execution:
         self.steps = 0
         self.tool_calls = 0
         self.revisions = 0
+        self.format_retried = False
         self.final_only = False
         self.calculation: Candidate | None = None
         self.adapter = manifest(prepared.task.domain) if config.arm == "A3" else None
@@ -153,6 +155,7 @@ class Execution:
                 schemas,
                 self.config,
                 required_tool=required_tool,
+                response_schema=CANDIDATE_SCHEMA if self.format_retried and not schemas else None,
             )
         except (httpx.HTTPError, ValueError) as exc:
             self.event("model", {"step": self.steps, "error": type(exc).__name__})
@@ -231,7 +234,18 @@ class Execution:
         try:
             candidate = Candidate.model_validate_json(reply.content or "")
         except ValidationError:
-            self.rejected("Return the structured JSON answer with the required fields")
+            reason = "Return the structured JSON answer with the required fields"
+            if self.config.arm in {"A2", "A3"} and not self.format_retried:
+                self.format_retried = True
+                self.final_only = True
+                self.event("format_retry", {"step": self.steps, "reason": reason})
+                self.messages.append(
+                    Message(
+                        role="user", content=f"{reason}. Return only the corrected JSON object."
+                    )
+                )
+            else:
+                self.finish("unresolved", reason)
             return
         if self.calculation:
             updates = {
