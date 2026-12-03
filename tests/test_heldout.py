@@ -67,15 +67,30 @@ def frozen_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.mark.parametrize("workflow", ["finqa", "intake"])
+@pytest.mark.parametrize("arm", ["A2", "A3"])
 async def test_frozen_evaluation_keeps_reference_and_scoring_outside_model_requests(
-    tmp_path: Path, frozen_manifest: Path, workflow: str
+    tmp_path: Path, frozen_manifest: Path, workflow: str, arm: str
 ) -> None:
     requests: list[bytes] = []
+    steps = 3 if arm == "A3" else 2
 
     def model(request: httpx.Request) -> httpx.Response:
         requests.append(request.content)
-        if len(requests) % 2:
+        step = (len(requests) - 1) % steps
+        if step == 0:
+            if arm == "A3" and workflow == "finqa":
+                return tool_reply(
+                    "calculate", {"operation": "subtract", "evidence_ids": ["cell-1-1", "cell-1-2"]}
+                )
+            if arm == "A3":
+                return tool_reply("firm_rule_gate", {})
             return tool_reply("lookup_evidence", {"query": "Revenue housing California"})
+        if arm == "A3":
+            if step == 1:
+                return reply({"answer": "deliberately invalid"})
+            messages = json.loads(request.content)["messages"]
+            tool = next(message for message in messages if message["role"] == "tool")
+            return reply(json.loads(tool["content"]))
         if workflow == "finqa":
             return reply({"answer": "60", "evidence_ids": ["cell-1-1", "cell-1-2"]})
         return reply({"answer": "accept", "evidence_ids": ["fact-1", "fact-2"]})
@@ -86,7 +101,7 @@ async def test_frozen_evaluation_keeps_reference_and_scoring_outside_model_reque
             json={
                 "workflow": workflow,
                 "split": "heldout",
-                "arm": "A2",
+                "arm": arm,
                 "model_profile": "local",
                 "task_limit": 2,
             },
@@ -107,11 +122,15 @@ async def test_frozen_evaluation_keeps_reference_and_scoring_outside_model_reque
         ]
         traces = (await client.get(f"/runs/{run_id}/traces")).json()
 
-    assert len(requests) == 4
+    assert len(requests) == 2 * steps
     for payload in [*requests, json.dumps(traces).encode()]:
         assert SENTINEL.encode() not in payload and PROGRAM_SENTINEL.encode() not in payload
-    assert requests[:2] == requests[2:]
+    assert requests[:steps] == requests[steps:]
     assert [row["kind"] for row in traces].count("tool") == 2
+    if arm == "A3":
+        assert [row["detail"]["passed"] for row in traces if row["kind"] == "verification"] == [
+            False, True, False, True
+        ]
 
 
 async def test_frozen_evaluation_rejects_a_changed_source(
