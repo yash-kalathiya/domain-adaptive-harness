@@ -3,7 +3,7 @@ from typing import Protocol
 import httpx
 from pydantic import BaseModel, Field, JsonValue
 
-from dah.contracts import RunConfig
+from dah.contracts import Candidate, RunConfig
 
 
 class FunctionCall(BaseModel):
@@ -53,7 +53,7 @@ class Model(Protocol):
         *,
         max_tokens: int = 1024,
         required_tool: str | None = None,
-        response_schema: dict[str, JsonValue] | None = None,
+        require_candidate_schema: bool = False,
     ) -> Completion: ...
 
 
@@ -81,7 +81,7 @@ class OpenAIModel:
         *,
         max_tokens: int = 1024,
         required_tool: str | None = None,
-        response_schema: dict[str, JsonValue] | None = None,
+        require_candidate_schema: bool = False,
     ) -> Completion:
         body = {
             "model": self.name,
@@ -97,10 +97,10 @@ class OpenAIModel:
                 body["tool_choice"] = "required"
             elif required_tool:
                 body["tool_choice"] = {"type": "function", "function": {"name": required_tool}}
-        elif response_schema is not None:
+        elif require_candidate_schema:
             body["response_format"] = {
                 "type": "json_schema",
-                "json_schema": {"name": "candidate", "schema": response_schema},
+                "json_schema": {"name": "candidate", "schema": Candidate.model_json_schema()},
             }
         else:
             body["response_format"] = {"type": "json_object"}
@@ -123,7 +123,7 @@ class ScriptedModel:
         *,
         max_tokens: int = 1024,
         required_tool: str | None = None,
-        response_schema: dict[str, JsonValue] | None = None,
+        require_candidate_schema: bool = False,
     ) -> Completion:
         reply = next(self.replies, None)
         if reply is None:
