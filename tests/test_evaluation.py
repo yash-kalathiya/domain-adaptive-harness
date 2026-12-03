@@ -256,12 +256,15 @@ async def test_excessive_tool_batch_is_exhausted_before_execution(
         )
 
 
+@pytest.mark.parametrize("harness", ["python", "deepseek"])
 async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    harness: str,
 ) -> None:
     monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:18181/v1")
     monkeypatch.setenv("DAH_FINQA", str(tmp_path))
+    split = "development" if harness == "deepseek" else "heldout"
     rows = [
         {
             "id": case,
@@ -275,9 +278,11 @@ async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
                 "gold_inds": {"table_1": "Revenue"},
             },
         }
-        for case in FINQA_IDS["heldout"]
+        for case in FINQA_IDS[split]
     ]
-    (tmp_path / "test.json").write_text(json.dumps(rows))
+    (tmp_path / ("dev.json" if split == "development" else "test.json")).write_text(
+        json.dumps(rows)
+    )
     seen: list[bytes] = []
     replies = iter(
         [
@@ -309,7 +314,8 @@ async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
             "/runs",
             json={
                 "workflow": "finqa",
-                "split": "heldout",
+                "split": split,
+                "harness": harness,
                 "arm": "A3",
                 "model_profile": "local",
                 "task_limit": 1,

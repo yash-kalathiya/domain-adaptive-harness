@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from hashlib import sha256
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
@@ -42,7 +43,7 @@ def revisions(
     local_model: Model | None,
 ) -> dict[str, str]:
     bench = benchmarks.load(config)
-    return {
+    snapshot = {
         "service": SERVICE_REVISION,
         "benchmark": bench.revision,
         "model": local_model.revision
@@ -51,6 +52,14 @@ def revisions(
         "prompt": PROMPT_REVISION,
         "adapter": manifest(config.workflow).version if config.arm == "A3" else "disabled",
     }
+
+    if config.harness == "deepseek":
+        try:
+            snapshot["runtime"] = version("deepseek-harness-sdk")
+            snapshot["runtime_bundle"] = version("deepseek-harness-runtime-bin")
+        except PackageNotFoundError as exc:
+            raise ValueError("Install the comparison dependency group for DeepSeek") from exc
+    return snapshot
 
 
 async def execute_run(
@@ -208,6 +217,12 @@ def create_app(
             raise HTTPException(422, "Held-out Evaluation Runs must use the local model")
         if config.workflow == "fixture" and (config.split != "development" or config.arm != "A0"):
             raise HTTPException(422, "The arithmetic fixture supports development A0")
+        if config.harness == "deepseek" and (
+            config.split != "development"
+            or config.arm not in {"A2", "A3"}
+            or config.model_profile != "local"
+        ):
+            raise HTTPException(422, "DeepSeek comparison supports local development A2 and A3")
         try:
             snapshot = revisions(config, benchmarks, local_model)
         except ValueError as exc:

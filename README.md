@@ -72,6 +72,22 @@ uv sync --locked --group comparison
 uv run --locked --group comparison python -m scripts.deepseek_probe
 ```
 
+## Evaluate DeepSeek Harness
+
+Install the pinned SDK and runtime through the comparison dependency group, then
+start the API against the local model as above.
+
+```sh
+uv sync --locked --group comparison
+uv run --locked --group comparison uvicorn dah.api:create_app --factory --host 127.0.0.1 --port 18182
+uv run --locked --group comparison python -m scripts.run_study deepseek-comparison --output data/deepseek-comparison.json
+```
+
+The API accepts `harness: "deepseek"` for local A2 and A3 development runs.
+The comparison uses the first Intake Triage and FinQA development cases.
+Retrieve the saved provider, model, tool, and verification trace by run ID.
+Python remains the default.
+
 ## Container and checks
 
 ```sh

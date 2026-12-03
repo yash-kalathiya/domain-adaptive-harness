@@ -13,10 +13,14 @@ from pydantic import JsonValue, ValidationError
 
 from dah.contracts import Candidate, Evidence, Outcome, Result, RunConfig, TraceEvent
 from dah.domain import JSON_OBJECT, PreparedTask, manifest, prompt, retrieve, tool_registry, verify
-from dah.model import Message, Model
+from dah.model import Choice, Completion, Message, Model
 
 STEP_LIMIT = 15
 TOOL_LIMIT = 10
+TOOL_FINAL_INSTRUCTION = (
+    "Copy the tool's JSON fields and values into your final JSON. "
+    "The answer must be exactly the tool's answer string with no added prose."
+)
 TIME_LIMIT = 120
 CONTEXT_BUDGET = 6500
 PROMPT_REVISION = "pilot-6"
@@ -163,6 +167,38 @@ class Execution:
             self.event("model", {"step": self.steps, "error": type(exc).__name__})
             self.finish("error", "Model endpoint error or malformed response")
             return
+        choice = self.record_model(response, start)
+        if self.done:
+            return
+        reply = choice.message
+        self.messages.append(reply)
+
+        if reply.tool_calls:
+            if not schemas:
+                self.finish("unresolved", "The selected arm cannot call tools")
+                return
+            if self.tool_calls + len(reply.tool_calls) > TOOL_LIMIT:
+                self.finish("exhausted", "Tool-call budget exhausted")
+                return
+            for call in reply.tool_calls:
+                self.tool_calls += 1
+                name = call.function.name
+                output = self.call_tool(name, call.id, call.function.arguments)
+                self.messages.append(
+                    Message(role="tool", tool_call_id=call.id, content=json.dumps(output))
+                )
+            if self.final_only:
+                self.messages.append(
+                    Message(
+                        role="user",
+                        content=TOOL_FINAL_INSTRUCTION,
+                    )
+                )
+            return
+
+        self.accept_candidate(reply.content)
+
+    def record_model(self, response: Completion, start: float) -> Choice:
         usage = response.counts()
         for name, count in usage.items():
             self.result.usage[name] = self.result.usage.get(name, 0) + count
@@ -179,62 +215,40 @@ class Execution:
         )
         if choice.finish_reason == "length":
             self.finish("exhausted", "Model output limit reached")
-            return
-        self.messages.append(reply)
+        return choice
 
-        if reply.tool_calls:
-            if not schemas:
-                self.finish("unresolved", "The selected arm cannot call tools")
-                return
-            if self.tool_calls + len(reply.tool_calls) > TOOL_LIMIT:
-                self.finish("exhausted", "Tool-call budget exhausted")
-                return
-            for call in reply.tool_calls:
-                self.tool_calls += 1
-                started = perf_counter()
-                name = call.function.name
-                tool = self.tools.get(name)
-                try:
-                    if tool is None or not call.id:
-                        raise ValueError(
-                            "Tool is outside this task's allowlist or call ID is missing"
-                        )
-                    output = tool.call(call.function.arguments)
-                except (ValueError, DecimalException) as exc:
-                    output = {"error": str(exc)}
-                self.event(
-                    "tool",
-                    {
-                        "name": name,
-                        "call_id": call.id,
-                        "output": output,
-                        "latency_ms": round((perf_counter() - started) * 1000, 3),
-                    },
-                )
-                self.messages.append(
-                    Message(role="tool", tool_call_id=call.id, content=json.dumps(output))
-                )
-                if (
-                    self.adapter
-                    and name in {"firm_rule_gate", "calculate"}
-                    and isinstance(output, dict)
-                    and "error" not in output
-                ):
-                    self.final_only = True
-                    if name == "calculate":
-                        self.calculation = Candidate.model_validate(output)
-            if self.final_only:
-                self.messages.append(
-                    Message(
-                        role="user",
-                        content="Copy the tool's JSON fields and values into your final JSON. "
-                        "The answer must be exactly the tool's answer string with no added prose.",
-                    )
-                )
-            return
-
+    def call_tool(self, name: str, call_id: str, arguments: str) -> JsonValue:
+        started = perf_counter()
+        tool = self.tools.get(name)
         try:
-            candidate = Candidate.model_validate_json(reply.content or "")
+            if tool is None or not call_id:
+                raise ValueError("Tool is outside this task's allowlist or call ID is missing")
+            output = tool.call(arguments)
+        except (ValueError, DecimalException) as exc:
+            output = {"error": str(exc)}
+        self.event(
+            "tool",
+            {
+                "name": name,
+                "call_id": call_id,
+                "output": output,
+                "latency_ms": round((perf_counter() - started) * 1000, 3),
+            },
+        )
+        if (
+            self.adapter
+            and name in {"firm_rule_gate", "calculate"}
+            and isinstance(output, dict)
+            and "error" not in output
+        ):
+            self.final_only = True
+            if name == "calculate":
+                self.calculation = Candidate.model_validate(output)
+        return output
+
+    def accept_candidate(self, content: str | None) -> None:
+        try:
+            candidate = Candidate.model_validate_json(content or "")
         except ValidationError:
             reason = "Return the structured JSON answer with the required fields"
             if self.config.arm in {"A2", "A3"} and self.format_retry == "available":
@@ -309,7 +323,11 @@ def build_graph(
 async def execute(execution: Execution) -> tuple[Result, list[TraceEvent]]:
     try:
         async with asyncio.timeout(TIME_LIMIT):
-            if execution.config.harness == "langgraph":
+            if execution.config.harness == "deepseek":
+                from dah.deepseek import execute_deepseek
+
+                await execute_deepseek(execution)
+            elif execution.config.harness == "langgraph":
                 graph = build_graph(execution)
                 with tracing_context(enabled=False):
                     await graph.ainvoke({"done": False}, config={"recursion_limit": STEP_LIMIT + 2})
