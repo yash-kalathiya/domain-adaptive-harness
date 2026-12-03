@@ -1,5 +1,6 @@
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -350,6 +351,12 @@ class Benchmarks:
         seen_cases = set(FINQA_IDS["development"]) | set(FINQA_IDS["heldout"])
         if seen_cases.intersection(manifest.finqa_ids):
             raise ValueError("Frozen FinQA split overlaps with development or pilot cases")
+        seen_inquiries = {
+            inquiry_key(fragment.text for fragment in example.prepared.evidence)
+            for example in (*intake_development_cases(), *intake_pilot_cases())
+        }
+        if any(inquiry_key(case.fragments) in seen_inquiries for case in manifest.intake):
+            raise ValueError("Frozen Intake split overlaps with development or pilot inquiries")
         corpus = (self.directory / "test.json").read_bytes()
         if sha256(corpus).hexdigest() != manifest.finqa_source_sha256:
             raise ValueError("FinQA corpus does not match the frozen manifest digest")
@@ -404,27 +411,32 @@ class Benchmarks:
             return Benchmark(INTAKE_DEVELOPMENT_REVISION, intake_development_cases())
         if self.frozen_intake is not None:
             return self.frozen_intake
-        return Benchmark(
-            "intake-heldout-1",
+        return Benchmark("intake-heldout-1", intake_pilot_cases())
+
+
+def inquiry_key(fragments: Iterable[str]) -> tuple[str, ...]:
+    return tuple(sorted(" ".join(fragment.casefold().split()) for fragment in fragments))
+
+
+def intake_pilot_cases() -> tuple[Example, ...]:
+    return (
+        legal_case(
+            "intake-test-001",
             (
-                legal_case(
-                    "intake-test-001",
-                    (
-                        "I need help with housing.",
-                        "The property is in California.",
-                        "No conflict reported.",
-                    ),
-                    "accept",
-                    (1, 2, 3),
-                ),
-                legal_case(
-                    "intake-test-002",
-                    (
-                        "I have a housing dispute.",
-                        "The property is in Nevada.",
-                    ),
-                    "decline",
-                    (2,),
-                ),
+                "I need help with housing.",
+                "The property is in California.",
+                "No conflict reported.",
             ),
-        )
+            "accept",
+            (1, 2, 3),
+        ),
+        legal_case(
+            "intake-test-002",
+            (
+                "I have a housing dispute.",
+                "The property is in Nevada.",
+            ),
+            "decline",
+            (2,),
+        ),
+    )

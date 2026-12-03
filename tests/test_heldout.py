@@ -124,3 +124,17 @@ async def test_frozen_evaluation_rejects_a_changed_source(
             tmp_path / "runs.sqlite3", httpx.MockTransport(lambda _: reply({"answer": "60"}))
         ) as client:
             await client.post("/runs", json={"workflow": "finqa", "split": "heldout"})
+
+
+async def test_frozen_evaluation_rejects_a_reused_intake_inquiry(
+    tmp_path: Path, frozen_manifest: Path
+) -> None:
+    manifest = json.loads(frozen_manifest.read_bytes())
+    manifest["intake"][0]["fragments"] = ["This is a housing matter."]
+    manifest["intake"][0]["required_facts"] = [1]
+    frozen_manifest.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="Frozen Intake split overlaps"):
+        async with api(
+            tmp_path / "runs.sqlite3", httpx.MockTransport(lambda _: reply({"answer": "accept"}))
+        ) as client:
+            await client.post("/runs", json={"workflow": "intake", "split": "heldout"})
