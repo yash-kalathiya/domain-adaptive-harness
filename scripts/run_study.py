@@ -9,6 +9,8 @@ from typing import Any
 
 import httpx
 
+from dah.contracts import RunRecord
+
 
 def interval(successes: int, tasks: int) -> list[float] | None:
     if not tasks:
@@ -21,14 +23,23 @@ def interval(successes: int, tasks: int) -> list[float] | None:
     return [round(max(0, center - width), 4), round(min(1, center + width), 4)]
 
 
-def measure(client: httpx.Client, parameters: dict[str, Any]) -> dict[str, Any]:
+def measure(
+    client: httpx.Client, parameters: dict[str, Any], *, frozen_holdout: bool = False
+) -> dict[str, Any]:
     started = monotonic()
     response = client.post("/runs", json=parameters)
     response.raise_for_status()
     job = response.json()
+    if frozen_holdout:
+        revisions = job["revisions"]
+        if not revisions["benchmark"].startswith("heldout-v2:"):
+            raise ValueError("Paired Evaluation Runs require the frozen held-out manifest")
+        if revisions["model"] == "local-unpinned":
+            raise ValueError("Paired Evaluation Runs require a pinned model revision")
     route = "/runs/" + job["run_id"]
+    wait_limit = max(900, 150 * parameters["task_limit"])
     while job["status"] in {"queued", "running"}:
-        if monotonic() - started > 900:
+        if monotonic() - started > wait_limit:
             raise TimeoutError(f"{job['run_id']} exceeded the client wait time")
         sleep(0.75)
         response = client.get(route)
@@ -86,16 +97,29 @@ def measure(client: httpx.Client, parameters: dict[str, Any]) -> dict[str, Any]:
 def pairs(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
     comparisons = {}
     for workflow in ("intake", "finqa"):
+        matching = [run for run in rows if run["run"]["config"]["workflow"] == workflow]
+        if len(matching) != 2:
+            raise ValueError(f"Expected two Evaluation Runs for {workflow}")
+        a2_run, a3_run = sorted(matching, key=lambda row: row["run"]["config"]["arm"])
+        first, second = (RunRecord.model_validate(row["run"]) for row in (a2_run, a3_run))
+        if (first.config.arm, second.config.arm) != ("A2", "A3"):
+            raise ValueError(f"Expected A2 and A3 Evaluation Runs for {workflow}")
+        if first.config.model_dump(exclude={"arm"}) != second.config.model_dump(exclude={"arm"}):
+            raise ValueError(f"Unmatched run settings for {workflow}")
+        first_revisions = {key: value for key, value in first.revisions.items() if key != "adapter"}
+        second_revisions = {key: value for key, value in second.revisions.items() if key != "adapter"}
+        if first_revisions != second_revisions:
+            raise ValueError(f"Unmatched revisions for {workflow}")
+        counts = tuple(len(row["case_results"]) for row in (a2_run, a3_run))
         a2, a3 = (
             {
                 row["task_id"]: bool(row["score"] and row["score"]["correct"])
-                for run in rows
-                if run["run"]["config"]["workflow"] == workflow
-                and run["run"]["config"]["arm"] == arm
                 for row in run["case_results"]
             }
-            for arm in ("A2", "A3")
+            for run in (a2_run, a3_run)
         )
+        if not a2 or (len(a2), len(a3)) != counts:
+            raise ValueError(f"Missing or duplicate task IDs for {workflow}")
         if set(a2) != set(a3):
             raise ValueError(f"Unmatched results for {workflow}")
         comparisons[workflow] = {
@@ -107,7 +131,9 @@ def pairs(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
     return comparisons
 
 
-def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
+def study(
+    url: str, mode: str, output: Path, selected_harness: str, *, count: int = 2
+) -> None:
     if mode in {"feasibility", "deepseek-comparison"}:
         candidate = "deepseek" if mode == "deepseek-comparison" else "langgraph"
         configs = [
@@ -150,7 +176,7 @@ def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
                 "harness": selected_harness,
                 "arm": arm,
                 "split": "heldout",
-                "task_limit": 2,
+                "task_limit": count,
             }
             for workflow in ("intake", "finqa")
             for arm in ("A2", "A3")
@@ -160,7 +186,11 @@ def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
     with httpx.Client(base_url=url, timeout=10, trust_env=False) as client:
         for config in configs:
             summary["runs"].append(
-                measure(client, {**config, "model_profile": "local", "seed": 42})
+                measure(
+                    client,
+                    {**config, "model_profile": "local", "seed": 42},
+                    frozen_holdout=mode == "paired",
+                )
             )
             output.write_text(json.dumps(summary, indent=2) + "\n")
     if mode == "format-smoke":
@@ -168,7 +198,7 @@ def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
             statuses = run["statuses"]
             if statuses.get("answered", 0) + statuses.get("escalated", 0) != 1:
                 raise RuntimeError(f"Format smoke did not yield a Candidate; see {output}")
-    if mode == "pilot":
+    if mode in {"pilot", "paired"}:
         summary["paired"] = pairs(summary["runs"])
         output.write_text(json.dumps(summary, indent=2) + "\n")
 
@@ -176,10 +206,17 @@ def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "mode", choices=["feasibility", "deepseek-comparison", "format-smoke", "baselines", "pilot"]
+        "mode",
+        choices=["feasibility", "deepseek-comparison", "format-smoke", "baselines", "pilot", "paired"],
     )
     parser.add_argument("--url", default="http://127.0.0.1:18182")
     parser.add_argument("--harness", default="python", choices=["python", "langgraph"])
+    parser.add_argument("--cases", type=int, help="Held-out cases per workflow for paired mode")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    study(args.url, args.mode, args.output, args.harness)
+    if args.mode == "paired":
+        if args.harness != "python" or args.cases is None or not 3 <= args.cases <= 200:
+            parser.error("paired mode requires the Python harness and --cases between 3 and 200")
+    elif args.cases is not None:
+        parser.error("--cases is only available in paired mode")
+    study(args.url, args.mode, args.output, args.harness, count=args.cases or 2)
