@@ -62,6 +62,7 @@ def measure(client: httpx.Client, parameters: dict[str, Any]) -> dict[str, Any]:
         "statuses": {state: sum(row["status"] == state for row in results) for state in states},
         "model_calls": sum(event["kind"] == "model" for event in traces),
         "tool_calls": sum(event["kind"] == "tool" for event in traces),
+        "format_retries": sum(event["kind"] == "format_retry" for event in traces),
         "total_tokens": sum(row["usage"].get("total_tokens", 0) for row in results),
         "latency_ms": [row["latency_ms"] for row in results],
         "case_results": [
@@ -119,6 +120,17 @@ def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
             for harness in ("python", "langgraph")
             for workflow in ("intake", "finqa")
         ]
+    elif mode == "format-smoke":
+        configs = [
+            {
+                "workflow": "intake",
+                "harness": selected_harness,
+                "arm": arm,
+                "split": "development",
+                "task_limit": 1,
+            }
+            for arm in ("A2", "A3")
+        ]
     elif mode == "baselines":
         configs = [
             {
@@ -150,6 +162,11 @@ def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
                 measure(client, {**config, "model_profile": "local", "seed": 42})
             )
             output.write_text(json.dumps(summary, indent=2) + "\n")
+    if mode == "format-smoke":
+        for run in summary["runs"]:
+            statuses = run["statuses"]
+            if statuses.get("answered", 0) + statuses.get("escalated", 0) != 1:
+                raise RuntimeError(f"Format smoke did not yield a Candidate; see {output}")
     if mode == "pilot":
         summary["paired"] = pairs(summary["runs"])
         output.write_text(json.dumps(summary, indent=2) + "\n")
@@ -157,7 +174,7 @@ def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["feasibility", "baselines", "pilot"])
+    parser.add_argument("mode", choices=["feasibility", "format-smoke", "baselines", "pilot"])
     parser.add_argument("--url", default="http://127.0.0.1:18182")
     parser.add_argument("--harness", default="python", choices=["python", "langgraph"])
     parser.add_argument("--output", required=True, type=Path)

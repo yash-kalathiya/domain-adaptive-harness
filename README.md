@@ -54,6 +54,17 @@ uv run --locked python -m scripts.run_study baselines --output data/baselines.js
 uv run --locked python -m scripts.run_study pilot --output data/pilot.json
 ```
 
+For model request-format or template changes, start the candidate API above
+with `DAH_DATABASE` set to a separate SQLite file. Run this synthetic Intake
+Triage smoke before publishing the change.
+
+```sh
+uv run --locked python -m scripts.run_study format-smoke --output data/format-smoke.json
+```
+
+The report records the Candidate outcome, score, and format retry count for
+A2 and A3. A completed Candidate can still contain an incorrect decision.
+
 The optional official DeepSeek SDK probe runs in a temporary home and records the effective model-facing tools for both development fixtures.
 
 ```sh
@@ -66,9 +77,10 @@ uv run --locked --group comparison python -m scripts.deepseek_probe
 ```sh
 podman build -t domain-adaptive-harness .
 podman run --rm -p 127.0.0.1:8000:8000 -v "$PWD/data:/data:Z" domain-adaptive-harness
-uv run --locked python -m pytest
+uv sync --locked --group comparison
+uv run --locked --group comparison python -m pytest
+uv run --locked --group comparison ruff check dah scripts tests
 uv run --locked --group comparison mypy dah scripts tests
-uv run --locked ruff check dah scripts tests
 ```
 
 For local-model inference on Fedora, use host networking and override the service command to bind Uvicorn to `127.0.0.1`. Pass the local model environment variables to the container and use a separate SQLite file for each active service instance.
