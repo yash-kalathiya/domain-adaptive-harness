@@ -4,7 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 Workflow = Literal["fixture", "intake", "finqa"]
 Arm = Literal["A0", "A1", "A2", "A3"]
-Harness = Literal["python", "langgraph"]
+Harness = Literal["python", "langgraph", "deepseek"]
 RunStatus = Literal["queued", "running", "completed", "failed", "interrupted"]
 Outcome = Literal["answered", "escalated", "unresolved", "exhausted", "error", "interrupted"]
 

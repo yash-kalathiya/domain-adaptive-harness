@@ -108,7 +108,8 @@ def pairs(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
 
 
 def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
-    if mode == "feasibility":
+    if mode in {"feasibility", "deepseek-comparison"}:
+        candidate = "deepseek" if mode == "deepseek-comparison" else "langgraph"
         configs = [
             {
                 "workflow": workflow,
@@ -117,7 +118,7 @@ def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
                 "split": "development",
                 "task_limit": 1,
             }
-            for harness in ("python", "langgraph")
+            for harness in ("python", candidate)
             for workflow in ("intake", "finqa")
         ]
     elif mode == "format-smoke":
@@ -174,7 +175,9 @@ def study(url: str, mode: str, output: Path, selected_harness: str) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["feasibility", "format-smoke", "baselines", "pilot"])
+    parser.add_argument(
+        "mode", choices=["feasibility", "deepseek-comparison", "format-smoke", "baselines", "pilot"]
+    )
     parser.add_argument("--url", default="http://127.0.0.1:18182")
     parser.add_argument("--harness", default="python", choices=["python", "langgraph"])
     parser.add_argument("--output", required=True, type=Path)

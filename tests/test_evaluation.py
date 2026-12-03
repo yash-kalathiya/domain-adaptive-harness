@@ -256,12 +256,15 @@ async def test_excessive_tool_batch_is_exhausted_before_execution(
         )
 
 
+@pytest.mark.parametrize("harness", ["python", "deepseek"])
 async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    harness: str,
 ) -> None:
     monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:18181/v1")
     monkeypatch.setenv("DAH_FINQA", str(tmp_path))
+    split = "development" if harness == "deepseek" else "heldout"
     rows = [
         {
             "id": case,
@@ -275,9 +278,11 @@ async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
                 "gold_inds": {"table_1": "Revenue"},
             },
         }
-        for case in FINQA_IDS["heldout"]
+        for case in FINQA_IDS[split]
     ]
-    (tmp_path / "test.json").write_text(json.dumps(rows))
+    (tmp_path / ("dev.json" if split == "development" else "test.json")).write_text(
+        json.dumps(rows)
+    )
     seen: list[bytes] = []
     replies = iter(
         [
@@ -309,7 +314,8 @@ async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
             "/runs",
             json={
                 "workflow": "finqa",
-                "split": "heldout",
+                "split": split,
+                "harness": harness,
                 "arm": "A3",
                 "model_profile": "local",
                 "task_limit": 1,
@@ -341,11 +347,13 @@ async def test_a3_tool_exchange_and_revision_do_not_receive_finqa_gold(
     assert all(b"367412008" not in body and b"private_program_923151" not in body for body in seen)
 
 
+@pytest.mark.parametrize("harness", ["python", "deepseek"])
 @pytest.mark.parametrize("arm", ["A2", "A3"])
 @pytest.mark.parametrize("recovers", [True, False])
 async def test_tool_arms_share_one_json_only_format_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    harness: str,
     arm: str,
     recovers: bool,
 ) -> None:
@@ -371,7 +379,13 @@ async def test_tool_arms_share_one_json_only_format_retry(
     async with api(tmp_path / "runs.sqlite3", httpx.MockTransport(scripted)) as client:
         response = await client.post(
             "/runs",
-            json={"workflow": "intake", "arm": arm, "model_profile": "local", "task_limit": 1},
+            json={
+                "workflow": "intake",
+                "harness": harness,
+                "arm": arm,
+                "model_profile": "local",
+                "task_limit": 1,
+            },
         )
         assert response.status_code == 202
         run_id = response.json()["run_id"]
