@@ -11,9 +11,16 @@ from dah.contracts import Candidate, Evidence, RunConfig, Score, Task
 from dah.domain import JSON_OBJECT, PreparedTask
 
 FINQA_REVISION = "0f16e2867befa6840783e58be38c9efb9229d742"
-# Small, declared pilot of binary operations. Upstream IDs are retained in results.
+# Declared cohorts of binary operations. Upstream IDs are retained in results.
 FINQA_IDS = {
-    "development": ("PM/2017/page_38.pdf-1", "PNC/2013/page_62.pdf-2"),
+    "development": (
+        "PM/2017/page_38.pdf-1",
+        "PNC/2013/page_62.pdf-2",
+        "ETR/2004/page_213.pdf-3",
+        "AES/2016/page_185.pdf-2",
+        "MRO/2015/page_18.pdf-1",
+        "RSG/2009/page_100.pdf-1",
+    ),
     "heldout": ("UNP/2011/page_33.pdf-3", "SNA/2013/page_84.pdf-2"),
 }
 
