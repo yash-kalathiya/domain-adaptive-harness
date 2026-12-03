@@ -1,0 +1,55 @@
+# Frozen Python evaluation
+
+The second paired study uses six FinQA cases and six synthetic Intake Triage
+cases. Both arms use the same frozen cases. The case manifest and private
+synthetic Intake source stay under the ignored `data/heldout-v2/` directory.
+Keep the original manifest with the results. Its digest covers both workflows'
+case selections and Intake labels. FinQA answers and gold programs stay in the
+pinned evaluator-side corpus.
+
+## Reproduce the manifest locally
+
+Use the pinned FinQA test file and a copy of the same private Intake case file.
+An Intake entry contains a task ID, inquiry fragments, firm profile, expected
+decision, and 1-based required evidence indices. Keep the case file in the
+evaluator's private data directory.
+
+```sh
+uv run --locked python -m scripts.freeze_heldout \
+  --finqa-test data/finqa/test.json \
+  --intake data/heldout-v2/intake-cases.json \
+  --output data/heldout-v2/manifest.json
+export DAH_FINQA="$PWD/data/finqa"
+export DAH_HELDOUT_MANIFEST="$PWD/data/heldout-v2/manifest.json"
+```
+
+The freeze command refuses to overwrite a manifest. The API validates the
+FinQA corpus digest at startup. Submitted held-out Evaluation Runs report the
+manifest digest under the benchmark revision. The six-case freeze uses
+`heldout-v2:95728164e0e0ad873abca8fbe2e61167a53d093c62c1b402e4b6f975e93e6167`.
+A service without the manifest setting continues to serve the earlier pilot
+split. Development runs use their existing datasets in either configuration.
+
+## Selection and scorer checks
+
+FinQA sampling uses the test corpus from revision `0f16e286`. It reserves
+the first 24 table-annotated binary addition and subtraction cases in the
+earlier seed-42 sort order, along with known pilot and development IDs.
+It excludes reports represented in that reserve. The earlier notes did not
+record the two inspected IDs, so the prefix is a conservative exclusion.
+A separate versioned hash order picks three addition and three subtraction
+cases from distinct reports. Each case has two distinct, unambiguous gold
+operand cells at the same scale and passes the deterministic operation guard.
+No inference results inform selection. Findings apply to this supported
+binary arithmetic slice. Public FinQA exposure during pretraining remains
+possible.
+
+Before any model run, the six FinQA programs agreed with the upstream
+`eval_program` arithmetic results at five decimal places. The local scorer
+accepted those answers with the source cells and rejected perturbed answers
+with incomplete citations. Six independently written Intake references
+agreed with the rule gate and scorer. The HTTP regression submits two
+identical model-facing cases per workflow with different evaluator
+references. Their received scores differ while the captured prompts and tool
+round trips are identical. The FinQA sentinel answer and program appear in
+neither model requests nor execution traces.

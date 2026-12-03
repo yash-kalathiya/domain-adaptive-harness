@@ -163,6 +163,7 @@ def create_app(
     database = path or Path(os.environ.get("DAH_DATABASE", "data/runs.sqlite3"))
 
     benchmark_dir = Path(os.environ.get("DAH_FINQA", "data/finqa"))
+    heldout_manifest = os.environ.get("DAH_HELDOUT_MANIFEST")
     model_url = os.environ.get("DAH_MODEL_URL")
 
     @asynccontextmanager
@@ -179,7 +180,9 @@ def create_app(
                 store = RunStore(database)
                 try:
                     store.recover()
-                    benchmarks = Benchmarks(benchmark_dir)
+                    benchmarks = Benchmarks(
+                        benchmark_dir, Path(heldout_manifest) if heldout_manifest else None
+                    )
                     local_model = (
                         OpenAIModel(
                             model_url,

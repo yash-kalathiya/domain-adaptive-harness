@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from dah.contracts import Candidate, Evidence, RunConfig, Score, Task
 from dah.domain import JSON_OBJECT, PreparedTask
+from dah.heldout import HeldoutManifest
 
 FINQA_REVISION = "0f16e2867befa6840783e58be38c9efb9229d742"
 # Declared cohorts of binary operations. Upstream IDs are retained in results.
@@ -325,10 +326,16 @@ def finqa_case(row: FinQARow) -> Example:
 @dataclass
 class Benchmarks:
     directory: Path
+    heldout_manifest: Path | None = None
     finqa: dict[str, Benchmark] = field(init=False, default_factory=dict)
+    frozen_intake: Benchmark | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
+        if self.heldout_manifest is not None:
+            self.load_frozen(self.heldout_manifest)
         for split, ids in FINQA_IDS.items():
+            if split in self.finqa:
+                continue
             file = self.directory / ("dev.json" if split == "development" else "test.json")
             if not file.is_file():
                 continue
@@ -336,6 +343,37 @@ class Benchmarks:
             records = {row["id"]: row for row in json.loads(content) if row["id"] in ids}
             examples = tuple(finqa_case(FinQARow.model_validate(records[key])) for key in ids)
             self.finqa[split] = Benchmark(sha256(content).hexdigest(), examples)
+
+    def load_frozen(self, path: Path) -> None:
+        content = path.read_bytes()
+        manifest = HeldoutManifest.model_validate_json(content)
+        seen_cases = set(FINQA_IDS["development"]) | set(FINQA_IDS["heldout"])
+        if seen_cases.intersection(manifest.finqa_ids):
+            raise ValueError("Frozen FinQA split overlaps with development or pilot cases")
+        corpus = (self.directory / "test.json").read_bytes()
+        if sha256(corpus).hexdigest() != manifest.finqa_source_sha256:
+            raise ValueError("FinQA corpus does not match the frozen manifest digest")
+        records = {row["id"]: row for row in json.loads(corpus) if row["id"] in manifest.finqa_ids}
+        if records.keys() != set(manifest.finqa_ids):
+            raise ValueError("Frozen FinQA split includes unknown case IDs")
+        revision = f"heldout-v2:{sha256(content).hexdigest()}"
+        self.finqa["heldout"] = Benchmark(
+            revision,
+            tuple(finqa_case(FinQARow.model_validate(records[key])) for key in manifest.finqa_ids),
+        )
+        self.frozen_intake = Benchmark(
+            revision,
+            tuple(
+                legal_case(
+                    case.task_id,
+                    case.fragments,
+                    case.answer,
+                    case.required_facts,
+                    profile=case.firm_profile.model_dump(),
+                )
+                for case in manifest.intake
+            ),
+        )
 
     def load(self, config: RunConfig) -> Benchmark:
         if config.workflow == "fixture":
@@ -364,6 +402,8 @@ class Benchmarks:
             return self.finqa[config.split]
         if config.split == "development":
             return Benchmark(INTAKE_DEVELOPMENT_REVISION, intake_development_cases())
+        if self.frozen_intake is not None:
+            return self.frozen_intake
         return Benchmark(
             "intake-heldout-1",
             (
