@@ -83,7 +83,27 @@ class OpenAIModel:
         required_tool: str | None = None,
         require_candidate_schema: bool = False,
     ) -> Completion:
-        body = {
+        body = self.request_body(
+            messages,
+            tools,
+            config,
+            max_tokens=max_tokens,
+            required_tool=required_tool,
+            require_candidate_schema=require_candidate_schema,
+        )
+        return await self.send(body)
+
+    def request_body(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, JsonValue]],
+        config: RunConfig,
+        *,
+        max_tokens: int = 1024,
+        required_tool: str | None = None,
+        require_candidate_schema: bool = False,
+    ) -> dict[str, object]:
+        body: dict[str, object] = {
             "model": self.name,
             "messages": [message.model_dump(exclude_none=True) for message in messages],
             "temperature": config.temperature,
@@ -104,6 +124,9 @@ class OpenAIModel:
             }
         else:
             body["response_format"] = {"type": "json_object"}
+        return body
+
+    async def send(self, body: dict[str, object]) -> Completion:
         response = await self.client.post(self.url, json=body)
         response.raise_for_status()
         return Completion.model_validate_json(response.content)

@@ -26,6 +26,12 @@ CONTEXT_BUDGET = 6500
 PROMPT_REVISION = "pilot-6"
 
 
+def context_size(messages: list[Message], schemas: list[dict[str, JsonValue]]) -> int:
+    return sum(
+        len(message.model_dump_json(exclude_none=True).encode()) for message in messages
+    ) + len(json.dumps(schemas).encode())
+
+
 def initial_evidence(prepared: PreparedTask, config: RunConfig) -> list[Evidence]:
     if config.arm != "A0":
         return retrieve(prepared.evidence, str(prepared.task.inputs["question"]))
@@ -138,11 +144,7 @@ class Execution:
 
     async def step(self) -> None:
         limit = 1 if self.config.arm in {"A0", "A1"} else STEP_LIMIT
-        size = sum(
-            len(message.model_dump_json(exclude_none=True).encode()) for message in self.messages
-        )
-        size += len(json.dumps(self.schemas).encode())
-        if self.steps >= limit or size > CONTEXT_BUDGET:
+        if self.steps >= limit or context_size(self.messages, self.schemas) > CONTEXT_BUDGET:
             self.finish("exhausted", "Model step or context budget exhausted")
             return
         self.steps += 1
@@ -321,13 +323,14 @@ def build_graph(
 
 
 async def execute(execution: Execution) -> tuple[Result, list[TraceEvent]]:
+    if execution.config.harness == "deepseek":
+        from dah.deepseek import execute_deepseek
+
+        await execute_deepseek(execution, TIME_LIMIT)
+        return execution.result, execution.trace
     try:
         async with asyncio.timeout(TIME_LIMIT):
-            if execution.config.harness == "deepseek":
-                from dah.deepseek import execute_deepseek
-
-                await execute_deepseek(execution)
-            elif execution.config.harness == "langgraph":
+            if execution.config.harness == "langgraph":
                 graph = build_graph(execution)
                 with tracing_context(enabled=False):
                     await graph.ainvoke({"done": False}, config={"recursion_limit": STEP_LIMIT + 2})

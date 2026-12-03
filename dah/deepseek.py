@@ -4,7 +4,7 @@ import asyncio
 import json
 import socket
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -15,10 +15,17 @@ import uvicorn
 from deepseek_harness import DeepSeekHarness, DeepSeekHarnessConfig  # type: ignore[import-untyped]
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, JsonValue, field_validator
+from pydantic import BaseModel, Field, JsonValue, field_validator
 
 from dah.domain import JSON_OBJECT
-from dah.engine import CONTEXT_BUDGET, STEP_LIMIT, TOOL_FINAL_INSTRUCTION, TOOL_LIMIT, Execution
+from dah.engine import (
+    CONTEXT_BUDGET,
+    STEP_LIMIT,
+    TOOL_FINAL_INSTRUCTION,
+    TOOL_LIMIT,
+    Execution,
+    context_size,
+)
 from dah.model import Completion, Message, OpenAIModel, ToolCall
 
 TOOL_PREFIX = "mcp__dah__"
@@ -38,7 +45,7 @@ class ProviderMessage(Message):
 class ModelRequest(BaseModel):
     model: str
     messages: list[ProviderMessage]
-    tools: list[dict[str, JsonValue]] = []
+    tools: list[dict[str, JsonValue]] = Field(default_factory=list)
     seed: int | None = None
     temperature: float | None = None
     max_tokens: int | None = None
@@ -145,48 +152,26 @@ def boundary(
     @app.post(route + "/v1/chat/completions")
     async def complete(body: ModelRequest) -> Response:
         if execution.done:
+            execution.event("provider_rejected", {"reason": "Task already ended"})
             return Response(status_code=400)
         if any(pending.values()):
+            execution.event("provider_rejected", {"reason": "Previous tool call still pending"})
             execution.finish("error", "DeepSeek left a tool call unexecuted")
-            return Response(status_code=400)
-        size = len(body.model_dump_json(exclude_none=True).encode())
-        if execution.steps >= STEP_LIMIT or size > CONTEXT_BUDGET:
-            execution.finish("exhausted", "Model step or context budget exhausted")
             return Response(status_code=400)
         expected = set(execution.tools)
         advertised = {
             str(JSON_OBJECT.validate_python(tool["function"])["name"]) for tool in body.tools
         }
         if body.model != model.name or advertised != {TOOL_PREFIX + name for name in expected}:
+            execution.event("provider_rejected", {"reason": "Model or tool allowlist changed"})
             execution.finish("error", "DeepSeek changed the configured model or tool allowlist")
             return Response(status_code=400)
-        execution.steps += 1
-        started = perf_counter()
-        execution.event("model_start", {"step": execution.steps})
-        execution.event(
-            "provider_request",
-            {
-                "path": "/v1/chat/completions",
-                "model": body.model,
-                "messages": [message.model_dump(exclude_none=True) for message in body.messages],
-                "tools": list(body.tools),
-                "seed": execution.config.seed,
-                "temperature": execution.config.temperature,
-                "max_tokens": 1024,
-                "reasoning": False,
-                "provider_seed": body.seed,
-                "provider_temperature": body.temperature,
-                "provider_max_tokens": body.max_tokens,
-            },
-        )
         required_tool = None
-        if execution.adapter and execution.steps == 1:
+        if execution.adapter and execution.steps == 0:
             required_tool = (
                 "firm_rule_gate" if execution.prepared.task.domain == "intake" else "any"
             )
         schema_retry = execution.format_retry == "pending"
-        if schema_retry:
-            execution.format_retry = "used"
         schemas = [] if execution.final_only else execution.schemas
         messages: list[Message] = [
             message.model_copy(
@@ -198,16 +183,37 @@ def boundary(
             else message
             for message in body.messages
         ]
-        if execution.final_only and messages[-1].role == "tool":
+        if execution.final_only and messages and messages[-1].role == "tool":
             messages.append(Message(role="user", content=TOOL_FINAL_INSTRUCTION))
+        if (
+            execution.steps >= STEP_LIMIT
+            or context_size(messages, execution.schemas) > CONTEXT_BUDGET
+        ):
+            execution.event("provider_rejected", {"reason": "Step or context limit"})
+            execution.finish("exhausted", "Model step or context budget exhausted")
+            return Response(status_code=400)
+        if schema_retry:
+            execution.format_retry = "used"
+        execution.steps += 1
+        execution.event("model_start", {"step": execution.steps})
+        effective = model.request_body(
+            messages,
+            schemas,
+            execution.config,
+            required_tool=required_tool,
+            require_candidate_schema=schema_retry,
+        )
+        execution.event(
+            "provider_request",
+            {
+                "path": "/v1/chat/completions",
+                "provider": JSON_OBJECT.validate_python(body.model_dump()),
+                "effective": JSON_OBJECT.validate_python(effective),
+            },
+        )
+        started = perf_counter()
         try:
-            response = await model.complete(
-                list(messages),
-                schemas,
-                execution.config,
-                required_tool=required_tool,
-                require_candidate_schema=schema_retry,
-            )
+            response = await model.send(effective)
         except (httpx.HTTPError, ValueError) as exc:
             execution.event("model", {"step": execution.steps, "error": type(exc).__name__})
             execution.finish("error", "Model endpoint error or malformed response")
@@ -301,7 +307,7 @@ def create_sdk(directory: Path, url: str, model: str) -> DeepSeekHarness:
     )
 
 
-async def execute_deepseek(execution: Execution) -> None:
+async def execute_deepseek(execution: Execution, time_limit: float) -> None:
     model = execution.model
     if not isinstance(model, OpenAIModel):
         raise TypeError("DeepSeek requires the local model profile")
@@ -323,31 +329,43 @@ async def execute_deepseek(execution: Execution) -> None:
             )
         )
         server_task = asyncio.create_task(server.serve(sockets=[sock]))
+        sdk_start = None
+        sdk_run = None
         try:
-            while not server.started:
-                if server_task.done():
-                    await server_task
-                    raise RuntimeError("DeepSeek loopback failed to start")
-                await asyncio.sleep(0.01)
-            session = await asyncio.to_thread(sdk.start_session)
-            while not execution.done:
-                prompt = execution.messages[-1].content or ""
-                outcome = await asyncio.to_thread(session.run, prompt)
-                if execution.done:
-                    break
-                if outcome.finish_reason != "completed":
-                    execution.event("runtime_error", {"finish_reason": outcome.finish_reason})
-                    execution.finish("error", "DeepSeek runtime failed before a final answer")
-                    break
-                if any(pending.values()):
-                    execution.finish("error", "DeepSeek left a tool call unexecuted")
-                    break
-                execution.accept_candidate(outcome.final_response)
+            async with asyncio.timeout(time_limit):
+                while not server.started:
+                    if server_task.done():
+                        await server_task
+                        raise RuntimeError("DeepSeek loopback failed to start")
+                    await asyncio.sleep(0.01)
+                sdk_start = asyncio.create_task(asyncio.to_thread(sdk.start_session))
+                session = await asyncio.shield(sdk_start)
+                while not execution.done:
+                    prompt = execution.messages[-1].content or ""
+                    sdk_run = asyncio.create_task(asyncio.to_thread(session.run, prompt))
+                    outcome = await asyncio.shield(sdk_run)
+                    if execution.done:
+                        break
+                    if outcome.finish_reason != "completed":
+                        execution.event("runtime_error", {"finish_reason": outcome.finish_reason})
+                        execution.finish("error", "DeepSeek runtime failed before a final answer")
+                        break
+                    if any(pending.values()):
+                        execution.finish("error", "DeepSeek left a tool call unexecuted")
+                        break
+                    execution.accept_candidate(outcome.final_response)
         except TimeoutError:
-            execution.finish("exhausted", "DeepSeek runtime deadline exceeded")
+            execution.finish("exhausted", "Task deadline exceeded")
         finally:
             try:
+                if sdk_start is not None and not sdk_start.done():
+                    # Startup may still be creating the subprocess when cancellation arrives.
+                    with suppress(Exception):
+                        await sdk_start
                 await asyncio.to_thread(sdk.close)
+                if sdk_run is not None and not sdk_run.done():
+                    with suppress(Exception):
+                        await sdk_run
             finally:
                 server.should_exit = True
                 await server_task
