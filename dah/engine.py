@@ -11,8 +11,18 @@ from langgraph.graph.state import CompiledStateGraph
 from langsmith import tracing_context
 from pydantic import JsonValue, ValidationError
 
+from dah import domain
 from dah.contracts import Candidate, Evidence, Outcome, Result, RunConfig, TraceEvent
-from dah.domain import JSON_OBJECT, PreparedTask, manifest, prompt, retrieve, tool_registry, verify
+from dah.domain import (
+    JSON_OBJECT,
+    AdapterManifest,
+    PreparedTask,
+    finance_tokens,
+    retrieve,
+    tokens,
+    tool_registry,
+    verify,
+)
 from dah.model import Choice, Completion, Message, Model
 
 STEP_LIMIT = 15
@@ -32,9 +42,13 @@ def context_size(messages: list[Message], schemas: list[dict[str, JsonValue]]) -
     ) + len(json.dumps(schemas).encode())
 
 
-def initial_evidence(prepared: PreparedTask, config: RunConfig) -> list[Evidence]:
+def initial_evidence(
+    prepared: PreparedTask, config: RunConfig, tokenize: Callable[[str], list[str]]
+) -> list[Evidence]:
     if config.arm != "A0":
-        return retrieve(prepared.evidence, str(prepared.task.inputs["question"]))
+        return retrieve(
+            prepared.evidence, str(prepared.task.inputs["question"]), tokenize=tokenize
+        )
     evidence = []
     size = 0
     for item in prepared.evidence:
@@ -53,6 +67,8 @@ class Execution:
         model: Model,
         trace_id: str,
         on_event: Callable[[TraceEvent], None] | None = None,
+        *,
+        adapter: AdapterManifest | None = None,
     ):
         self.prepared = prepared
         self.config = config
@@ -73,8 +89,11 @@ class Execution:
         self.format_retry: Literal["available", "pending", "used"] = "available"
         self.final_only = False
         self.calculation: Candidate | None = None
-        self.adapter = manifest(prepared.task.domain) if config.arm == "A3" else None
-        evidence = initial_evidence(prepared, config)
+        if adapter is not None and config.arm != "A3":
+            raise ValueError("An adapter override requires A3")
+        self.adapter = (adapter or domain.manifest(prepared.task.domain)) if config.arm == "A3" else None
+        tokenize = finance_tokens if self.adapter and prepared.task.domain == "finqa" else tokens
+        evidence = initial_evidence(prepared, config, tokenize)
         self.available = {row.evidence_id for row in evidence}
         if prepared.task.domain == "intake":
             self.available.update(row.evidence_id for row in prepared.evidence)
@@ -84,12 +103,12 @@ class Execution:
             if self.adapter
             else (("lookup_evidence",) if config.arm == "A2" else ())
         )
-        self.tools = tool_registry(prepared, names, self.available)
+        self.tools = tool_registry(prepared, names, self.available, tokenize=tokenize)
         self.schemas = [tool.schema() for tool in self.tools.values()]
         self.messages = [
             Message(
                 role="user",
-                content=prompt(prepared, evidence, config.arm, self.adapter),
+                content=domain.prompt(prepared, evidence, config.arm, self.adapter),
             )
         ]
         self.event(

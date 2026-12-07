@@ -1,6 +1,10 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+
+BENCHMARK_REVISION_HEADER = "X-DAH-Benchmark-Revision"
+MODEL_REVISION_HEADER = "X-DAH-Model-Revision"
+STUDY_PINS_HEADER = "X-DAH-Study-Pins"
 
 Workflow = Literal["fixture", "intake", "finqa"]
 Arm = Literal["A0", "A1", "A2", "A3"]
@@ -20,6 +24,43 @@ class RunConfig(BaseModel):
     seed: int = Field(default=42, ge=0, le=2**31 - 1)
     temperature: float = Field(default=0, ge=0, le=2)
     task_limit: int = Field(default=10, ge=1, le=200)
+
+
+RevisionPin = Annotated[str, Field(pattern=r"\S")]
+
+
+class StudyPins(BaseModel):
+    """Predeclared serving settings for one arm of a pinned study."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    service: RevisionPin
+    benchmark: RevisionPin
+    model: RevisionPin
+    model_name: RevisionPin
+    prompt: RevisionPin
+    adapter: RevisionPin
+    scorer: RevisionPin
+    model_calls: int = Field(gt=0)
+    tool_calls: int = Field(ge=0)
+    context_bytes: int = Field(gt=0)
+    task_seconds: int = Field(gt=0)
+    output_tokens: int = Field(gt=0)
+
+    @field_validator("model")
+    @classmethod
+    def pinned_model(cls, value: str) -> str:
+        if any(word in value.casefold() for word in ("unpinned", "placeholder")):
+            raise ValueError("Expected a pinned model revision, not a placeholder")
+        return value
+
+    def mismatches(self, revisions: dict[str, str]) -> list[str]:
+        expected = {key: str(value) for key, value in self.model_dump().items()}
+        return [
+            f"{field}: expected {value!r}, configured {revisions.get(field)!r}"
+            for field, value in expected.items()
+            if revisions.get(field) != value
+        ]
 
 
 class RunRecord(BaseModel):

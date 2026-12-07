@@ -1,45 +1,17 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 import pytest
-from conftest import complete
+from runtime_acceptance import complete, tool_reply
+from runtime_acceptance import connect as api
+from runtime_acceptance import json_reply as reply
 
-from dah.api import create_app
 from dah.benchmarks import FINQA_IDS
 from dah.contracts import Candidate
 
 pytestmark = pytest.mark.anyio
-
-
-@asynccontextmanager
-async def api(
-    database: Path,
-    transport: httpx.AsyncBaseTransport,
-) -> AsyncIterator[httpx.AsyncClient]:
-    app = create_app(database, model_transport=transport)
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
-    ):
-        yield client
-
-
-def reply(content: dict[str, object], *, reason: str = "stop") -> httpx.Response:
-    return httpx.Response(
-        200,
-        json={
-            "choices": [
-                {
-                    "finish_reason": reason,
-                    "message": {"role": "assistant", "content": json.dumps(content)},
-                }
-            ]
-        },
-    )
 
 
 async def test_interrupted_job_has_a_terminal_record_after_restart(
@@ -158,29 +130,6 @@ async def test_finqa_reference_and_grader_do_not_enter_model_input(
     assert len(requests) == 2
     assert all(
         b"367412008" not in body and b"sentinel_program_83442" not in body for body in requests
-    )
-
-
-def tool_reply(name: str, arguments: dict[str, object], count: int = 1) -> httpx.Response:
-    return httpx.Response(
-        200,
-        json={
-            "choices": [
-                {
-                    "message": {
-                        "role": "assistant",
-                        "tool_calls": [
-                            {
-                                "id": f"test-call-{index}",
-                                "type": "function",
-                                "function": {"name": name, "arguments": json.dumps(arguments)},
-                            }
-                            for index in range(count)
-                        ],
-                    }
-                }
-            ]
-        },
     )
 
 

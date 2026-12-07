@@ -113,16 +113,27 @@ def tokens(text: str) -> list[str]:
     return [term for term in re.findall(r"[a-z0-9]+", text) if term not in ignored]
 
 
+def finance_tokens(text: str) -> list[str]:
+    normalized = re.sub(
+        r"\b(?:[a-z]\.\s*)+[a-z]\b\.?",
+        lambda match: re.sub(r"[^a-z]", "", match[0]),
+        text.casefold(),
+    )
+    return tokens(normalized)
+
+
 def retrieve(
     evidence: tuple[Evidence, ...],
     query: str,
     limit: int = 5,
     budget: int = 2000,
+    *,
+    tokenize: Callable[[str], list[str]] = tokens,
 ) -> list[Evidence]:
     if not evidence:
         return []
-    terms = set(tokens(query))
-    documents = [Counter(tokens(item.text)) for item in evidence]
+    terms = set(tokenize(query))
+    documents = [Counter(tokenize(item.text)) for item in evidence]
     average_length = max(1, sum(sum(row.values()) for row in documents) / len(documents))
     frequency = {term: sum(term in row for row in documents) for term in terms}
 
@@ -326,10 +337,12 @@ def tool_registry(
     prepared: PreparedTask,
     names: tuple[str, ...],
     available: set[str],
+    *,
+    tokenize: Callable[[str], list[str]] = tokens,
 ) -> dict[str, Tool]:
     def lookup(args: Arguments) -> JsonValue:
         query = Lookup.model_validate(args.model_dump()).query
-        found = retrieve(prepared.evidence, query)
+        found = retrieve(prepared.evidence, query, tokenize=tokenize)
         available.update(item.evidence_id for item in found)
         return [JSON_OBJECT.validate_python(item.model_dump()) for item in found]
 

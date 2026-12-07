@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -7,6 +8,31 @@ from pydantic import TypeAdapter
 from dah.contracts import Result, RunConfig, RunRecord, RunStatus, TraceEvent
 
 TRACE_LIST = TypeAdapter(list[TraceEvent])
+
+
+def _record(db: sqlite3.Connection, run_id: str) -> RunRecord | None:
+    row = db.execute("SELECT record FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    return RunRecord.model_validate_json(row[0]) if row else None
+
+
+def _results(db: sqlite3.Connection, run_id: str) -> list[Result]:
+    rows = db.execute("SELECT result FROM artifacts WHERE run_id=? ORDER BY rowid", (run_id,))
+    return [Result.model_validate_json(row[0]) for row in rows]
+
+
+def saved_development(path: Path, run_id: str) -> tuple[RunRecord, list[Result]]:
+    """Read one complete development Evaluation Run, without opening it for writes."""
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        record = _record(db, run_id)
+        if record is None:
+            raise ValueError("Development Evaluation Run not found")
+        results = _results(db, run_id)
+    if record.run_id != run_id or len(results) != record.config.task_limit:
+        raise ValueError("Development Evaluation Run does not have its full result cohort")
+    if record.status != "completed" or record.config.split != "development":
+        raise ValueError("A completed development run is required")
+    return record, results
 
 
 class RunStore:
@@ -46,8 +72,7 @@ class RunStore:
         return run
 
     def get(self, run_id: str) -> RunRecord | None:
-        row = self.db.execute("SELECT record FROM runs WHERE run_id=?", (run_id,)).fetchone()
-        return RunRecord.model_validate_json(row[0]) if row else None
+        return _record(self.db, run_id)
 
     def claim(self) -> RunRecord | None:
         row = self.db.execute(
@@ -105,10 +130,7 @@ class RunStore:
             self.finish(run_id, "interrupted", "Service stopped before the run completed")
 
     def results(self, run_id: str) -> list[Result]:
-        rows = self.db.execute(
-            "SELECT result FROM artifacts WHERE run_id=? ORDER BY rowid", (run_id,)
-        )
-        return [Result.model_validate_json(row[0]) for row in rows]
+        return _results(self.db, run_id)
 
     def traces(self, run_id: str) -> list[TraceEvent]:
         rows = self.db.execute(

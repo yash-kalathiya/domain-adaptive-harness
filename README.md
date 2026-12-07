@@ -104,4 +104,8 @@ For local-model inference on Fedora, use host networking and override the servic
 
 The first pilot covers synthetic Intake Triage and a small FinQA subset with binary arithmetic. The evaluator keeps expected outcomes and gold programs outside the model request. Public benchmark records may have been seen in model pretraining.
 
-See the [Fedora milestone results](docs/milestone-results.md) for the selected harness, run IDs, scores, and comparison limits.
+See the [Fedora milestone results](docs/milestone-results.md) and the
+[frozen Python A2/A3 results](docs/paired-python-results.md) for measured scores
+and run IDs. See the [LangGraph acceptance report](docs/langgraph-acceptance.md)
+for runtime parity and gaps, and the [refinement results](docs/refinement-results.md)
+for the separate comparison with the hand-written A3 adapter.
