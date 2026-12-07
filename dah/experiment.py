@@ -15,7 +15,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dah.api import source_revision
-from dah.benchmarks import Benchmark, score
+from dah.benchmarks import Benchmark, finqa_known_cases, score, validate_refinement_cases
 from dah.contracts import Arm, Result, RunConfig, RunRecord, TraceEvent
 from dah.domain import AdapterManifest, manifest
 from dah.engine import Execution, execute
@@ -30,11 +30,13 @@ class StrictFrozen(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-def check_evaluation(config: RunConfig, benchmark_revision: str) -> None:
+def check_evaluation(config: RunConfig, benchmark_revision: str, baseline_arm: Arm) -> None:
+    if baseline_arm != "A3":
+        raise ValueError("Refinement baseline arm must be A3")
     if (config.split != "heldout" or config.arm != "A3"
-            or config.model_profile != "local" or config.workflow == "fixture"
+            or config.model_profile != "local" or config.workflow != "finqa"
             or config.harness not in {"python", "langgraph"}):
-        raise ValueError("Evaluation requires local heldout A3 on python or langgraph")
+        raise ValueError("Refinement requires local heldout FinQA A3 on python or langgraph")
     if re.fullmatch(r"heldout-v2:[0-9a-f]{64}", benchmark_revision) is None:
         raise ValueError("An independently frozen heldout-v2 benchmark revision is required")
 
@@ -93,7 +95,7 @@ class FrozenExperiment(StrictFrozen):
 
     @model_validator(mode="after")
     def verify(self) -> Self:
-        check_evaluation(self.config, self.benchmark_revision)
+        check_evaluation(self.config, self.benchmark_revision, self.baseline_arm)
         expected = changed_adapter(self.baseline, self.change)
         if self.candidate != expected:
             raise ValueError("Candidate must contain exactly the frozen allowlisted change")
@@ -122,7 +124,7 @@ async def propose(
     baseline_arm: Arm = "A3",
 ) -> FrozenExperiment:
     evaluation_config = RunConfig.model_validate_json(evaluation_config.model_dump_json())
-    check_evaluation(evaluation_config, benchmark_revision)
+    check_evaluation(evaluation_config, benchmark_revision, baseline_arm)
     counts = development_failures(development, results)
     base = manifest(evaluation_config.workflow)
     if (development.config.workflow != evaluation_config.workflow
@@ -200,6 +202,7 @@ async def evaluate(
         raise ValueError("Independent evaluation benchmark revision mismatch")
     examples = benchmark.examples[:frozen.config.task_limit]
     ids = [example.prepared.task.task_id for example in benchmark.examples]
+    validate_refinement_cases(ids, finqa_known_cases())
     if (not examples or len(set(ids)) != len(ids)
             or set(map(digest, ids)).intersection(frozen.development_ids)
             or any(example.prepared.task.domain != frozen.config.workflow
@@ -212,13 +215,9 @@ async def evaluate(
         # Alternate pair order to reduce systematic warm-cache/order effects.
         order = ("baseline", "candidate") if index % 2 == 0 else ("candidate", "baseline")
         for label in order:
-            config = frozen.config if label == "candidate" else frozen.config.model_copy(
-                update={"arm": frozen.baseline_arm}
-            )
             adapter = frozen.candidate if label == "candidate" else frozen.baseline
             execution = Execution(
-                example.prepared, config, model, uuid4().hex,
-                adapter=adapter if config.arm == "A3" else None,
+                example.prepared, frozen.config, model, uuid4().hex, adapter=adapter,
             )
             result, _ = await runner(execution)
             result.score = score(example, result.candidate)

@@ -28,16 +28,19 @@ formats are unchanged.
 5. In a separate process, `evaluate` verifies the freeze and only then loads the
    independent selection. It has no proposer or refinement callback. Both arms
    see the same ordered tasks, seed, temperature, model, harness, and budgets;
-   pair order alternates. Default baseline is the original fixed **A3** adapter,
-   isolating refinement. Predeclare `--baseline-arm A2` (or A0/A1) if measuring a
-   different ablation; the candidate always uses A3. No global adapter is mutated.
+   pair order alternates. The baseline is the original fixed **A3** adapter.
+   Only FinQA A3 vs. A3 is supported; other workflows and arms are rejected
+   before inference. No global adapter is mutated.
 
-Task IDs are checked for development overlap; the existing heldout-v2 loader
-also checks known development/pilot overlap. Operators must ensure semantic
-disjointness and genuine non-exposure: these checks cannot prove untouched data
-or rule out model pretraining contamination. Do not tune or re-propose based on
-evaluation output. Reuse of the same evaluation selection is an operator policy,
-not enforced by a global experiment registry.
+Task IDs are checked against the saved development results. The evaluator also
+requires the pinned FinQA test corpus and independently excludes the known
+development cases, pilot reserve, and deterministic paired-study cases, including
+other questions from the same source reports. Rehashing a replacement manifest
+does not bypass those checks. Operators must still account for any exposure
+outside those recorded cohorts, including possible model pretraining. Do not
+tune or re-propose based on evaluation output. Reuse is not enforced by a global
+experiment registry. These safeguards apply to future runs; they do not change
+the published measurements.
 
 ## Reproduce locally
 
@@ -57,8 +60,8 @@ Create `evaluation-config.json` with the unchanged `RunConfig` schema, for examp
 {"workflow":"finqa","split":"heldout","arm":"A3","harness":"python","model_profile":"local","seed":42,"temperature":0,"task_limit":10}
 ```
 
-Use `intake` for the other domain. `python` and `langgraph` are supported; the
-development-only DeepSeek comparison is deliberately excluded. Set `REVISION`
+`python` and `langgraph` are supported; the development-only DeepSeek comparison
+is deliberately excluded. Set `REVISION`
 to `heldout-v2:` followed by the SHA-256 of the independently prepared manifest.
 
 ```bash

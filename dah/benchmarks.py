@@ -9,10 +9,11 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from dah.contracts import Candidate, Evidence, RunConfig, Score, Task
-from dah.domain import JSON_OBJECT, PreparedTask
-from dah.heldout import HeldoutManifest
+from dah.domain import JSON_OBJECT, PreparedTask, validate_operation
+from dah.heldout import FrozenIntakeCase, HeldoutManifest
 
 FINQA_REVISION = "0f16e2867befa6840783e58be38c9efb9229d742"
+FINQA_TEST_SHA256 = "831dbfb2e785dbc227f895ce3f24046433467aec67b09db2bd6ac7692a8a30dc"
 # Declared cohorts of binary operations. Upstream IDs are retained in results.
 FINQA_IDS = {
     "development": (
@@ -324,16 +325,123 @@ def finqa_case(row: FinQARow) -> Example:
     )
 
 
+FINQA_BINARY = re.compile(r"(add|subtract)\(([^,]+),\s*([^,]+)\)")
+FINQA_OPERATIONS = ("add", "subtract")
+
+
+def finqa_report_id(task_id: str) -> str:
+    return task_id.rsplit("-", 1)[0]
+
+
+def finqa_known_cases() -> set[str]:
+    return {case_id for ids in FINQA_IDS.values() for case_id in ids}
+
+
+def validate_refinement_cases(task_ids: Iterable[str], reserve: Iterable[str]) -> None:
+    reserved_reports = {finqa_report_id(case_id) for case_id in reserve}
+    if any(finqa_report_id(case_id) in reserved_reports for case_id in task_ids):
+        raise ValueError("Refinement cohort overlaps a reserved FinQA case or report")
+
+
+def table_binary_operation(row: FinQARow) -> str | None:
+    match = FINQA_BINARY.fullmatch(row.qa.program)
+    if match and row.qa.gold_inds and all(key.startswith("table_") for key in row.qa.gold_inds):
+        return match[1]
+    return None
+
+
+def has_supported_operands(row: FinQARow, operation: str) -> bool:
+    example = finqa_case(row)
+    groups = example.reference.evidence_groups
+    match = FINQA_BINARY.fullmatch(row.qa.program)
+    if (
+        match is None
+        or len(groups) != 2
+        or any(len(group) != 1 for group in groups)
+        or groups[0] == groups[1]
+        or numeric(example.reference.answer) is None
+    ):
+        return False
+    evidence = {item.evidence_id: item for item in example.prepared.evidence}
+    left, right = (evidence[next(iter(group))] for group in groups)
+    if (
+        left.unit is None
+        or left.unit != right.unit
+        or numeric(left.value or "") != numeric(match[2])
+        or numeric(right.value or "") != numeric(match[3])
+    ):
+        return False
+    try:
+        validate_operation(row.qa.question, operation, left, right)
+    except ValueError:
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class FinQASelection:
+    eligible: tuple[tuple[FinQARow, str], ...]
+
+    @classmethod
+    def from_rows(cls, rows: Iterable[FinQARow]) -> "FinQASelection":
+        return cls(tuple((row, op) for row in rows if (op := table_binary_operation(row))))
+
+    def pilot_reserve(self) -> set[str]:
+        ordered = self.ordered("42")
+        return finqa_known_cases() | {row.id for row, _ in ordered[:24]}
+
+    def ordered(self, namespace: str) -> list[tuple[FinQARow, str]]:
+        return sorted(
+            self.eligible, key=lambda pair: sha256(f"{namespace}:{pair[0].id}".encode()).digest()
+        )
+
+    def paired_cases(self) -> tuple[str, ...]:
+        return self.select(self.pilot_reserve(), namespace="heldout-v2:42", quota=3)
+
+    def refinement_reserve(self) -> set[str]:
+        # Reproduce the paired cohort from the pinned corpus, not the candidate manifest.
+        return self.pilot_reserve().union(self.paired_cases())
+
+    def refinement_cases(self, prior_ids: Iterable[str]) -> tuple[str, ...]:
+        return self.select(
+            self.refinement_reserve().union(prior_ids), namespace="refinement-v1:42", quota=2,
+        )
+
+    def select(self, reserve: Iterable[str], *, namespace: str, quota: int) -> tuple[str, ...]:
+        used_reports = {finqa_report_id(case_id) for case_id in reserve}
+        candidates = self.ordered(namespace)
+        selected: list[str] = []
+        for operation in FINQA_OPERATIONS:
+            count = 0
+            for row, op in candidates:
+                report = finqa_report_id(row.id)
+                if op != operation or report in used_reports or not has_supported_operands(row, op):
+                    continue
+                used_reports.add(report)
+                selected.append(row.id)
+                count += 1
+                if count == quota:
+                    break
+            if count != quota:
+                raise ValueError(f"Insufficient eligible {operation} cases for {namespace}")
+        return tuple(selected)
+
+
 @dataclass
 class Benchmarks:
     directory: Path
     heldout_manifest: Path | None = None
+    refinement: bool = False
     finqa: dict[str, Benchmark] = field(init=False, default_factory=dict)
     frozen_intake: Benchmark | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
+        if self.refinement and self.heldout_manifest is None:
+            raise ValueError("Refinement requires a frozen held-out manifest")
         if self.heldout_manifest is not None:
             self.load_frozen(self.heldout_manifest)
+        if self.refinement:
+            return
         for split, ids in FINQA_IDS.items():
             if split in self.finqa:
                 continue
@@ -348,19 +456,20 @@ class Benchmarks:
     def load_frozen(self, path: Path) -> None:
         content = path.read_bytes()
         manifest = HeldoutManifest.model_validate_json(content)
-        seen_cases = set(FINQA_IDS["development"]) | set(FINQA_IDS["heldout"])
-        if seen_cases.intersection(manifest.finqa_ids):
+        if not self.refinement and finqa_known_cases().intersection(manifest.finqa_ids):
             raise ValueError("Frozen FinQA split overlaps with development or pilot cases")
-        seen_inquiries = {
-            inquiry_key(fragment.text for fragment in example.prepared.evidence)
-            for example in (*intake_development_cases(), *intake_pilot_cases())
-        }
-        if any(inquiry_key(case.fragments) in seen_inquiries for case in manifest.intake):
-            raise ValueError("Frozen Intake split overlaps with development or pilot inquiries")
+        validate_intake_holdout(manifest.intake)
         corpus = (self.directory / "test.json").read_bytes()
-        if sha256(corpus).hexdigest() != manifest.finqa_source_sha256:
+        source_digest = sha256(corpus).hexdigest()
+        if source_digest != manifest.finqa_source_sha256:
             raise ValueError("FinQA corpus does not match the frozen manifest digest")
-        records = {row["id"]: row for row in json.loads(corpus) if row["id"] in manifest.finqa_ids}
+        rows = json.loads(corpus)
+        if self.refinement:
+            if source_digest != FINQA_TEST_SHA256:
+                raise ValueError("Refinement requires the pinned FinQA test corpus")
+            selection = FinQASelection.from_rows(FinQARow.model_validate(row) for row in rows)
+            validate_refinement_cases(manifest.finqa_ids, selection.refinement_reserve())
+        records = {row["id"]: row for row in rows if row["id"] in manifest.finqa_ids}
         if records.keys() != set(manifest.finqa_ids):
             raise ValueError("Frozen FinQA split includes unknown case IDs")
         revision = f"heldout-v2:{sha256(content).hexdigest()}"
@@ -368,6 +477,8 @@ class Benchmarks:
             revision,
             tuple(finqa_case(FinQARow.model_validate(records[key])) for key in manifest.finqa_ids),
         )
+        if self.refinement:
+            return  # Intake rows are held-out manifest compatibility data only.
         self.frozen_intake = Benchmark(
             revision,
             tuple(
@@ -383,6 +494,9 @@ class Benchmarks:
         )
 
     def load(self, config: RunConfig) -> Benchmark:
+        if self.refinement and (config.workflow != "finqa" or config.split != "heldout"
+                                or config.model_profile != "local"):
+            raise ValueError("Refinement benchmark requires local heldout FinQA")
         if config.workflow == "fixture":
             return Benchmark(
                 "fixture-1",
@@ -416,6 +530,15 @@ class Benchmarks:
 
 def inquiry_key(fragments: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted(" ".join(fragment.casefold().split()) for fragment in fragments))
+
+
+def validate_intake_holdout(cases: Iterable[FrozenIntakeCase]) -> None:
+    seen_inquiries = {
+        inquiry_key(fragment.text for fragment in example.prepared.evidence)
+        for example in (*intake_development_cases(), *intake_pilot_cases())
+    }
+    if any(inquiry_key(case.fragments) in seen_inquiries for case in cases):
+        raise ValueError("Frozen Intake split overlaps with development or pilot inquiries")
 
 
 def intake_pilot_cases() -> tuple[Example, ...]:

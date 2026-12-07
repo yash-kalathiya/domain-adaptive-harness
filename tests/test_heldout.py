@@ -7,6 +7,9 @@ import pytest
 from conftest import complete
 from test_evaluation import api, reply, tool_reply
 
+from dah.heldout import HeldoutManifest
+from scripts import freeze_heldout, freeze_refinement_holdout
+
 pytestmark = pytest.mark.anyio
 SENTINEL = "367412008"
 PROGRAM_SENTINEL = "evaluator_only_program_9341"
@@ -64,6 +67,97 @@ def frozen_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("DAH_HELDOUT_MANIFEST", str(manifest))
     monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:18181/v1")
     return manifest
+
+
+@pytest.fixture
+def selection_source(tmp_path: Path) -> Path:
+    rows = [
+        {
+            "id": f"SYN/{index}/page_1.pdf-1",
+            "pre_text": [], "post_text": [],
+            "table": [["metric", "2024", "2023"], ["Revenue", "80", "20"]],
+            "qa": {
+                "question": "What was the change in Revenue?" if index % 2 else
+                            "What was the sum of Revenue?",
+                "exe_ans": "60" if index % 2 else "100",
+                "program": "subtract(80, 20)" if index % 2 else "add(80, 20)",
+                "gold_inds": {"table_1": "Revenue"},
+            },
+        }
+        for index in range(80)
+    ]
+    directory = tmp_path / "selection"
+    directory.mkdir()
+    source = directory / "test.json"
+    source.write_text(json.dumps(rows))
+    return source
+
+
+@pytest.mark.parametrize("fragments", [
+    ["  THIS is  A housing MATTER. "],
+    [" no CONFLICT reported.", "the PROPERTY is IN California.", " I  need help with HOUSING."],
+])
+def test_freeze_rejects_normalized_intake_overlap_before_creating_output(
+    selection_source: Path, monkeypatch: pytest.MonkeyPatch, fragments: list[str],
+) -> None:
+    monkeypatch.setattr(
+        freeze_heldout, "FINQA_TEST_SHA256", sha256(selection_source.read_bytes()).hexdigest()
+    )
+    intake = selection_source.with_name("intake.json")
+    intake.write_text(json.dumps([{
+        "task_id": "intake-holdout-v2-copied", "fragments": fragments,
+        "firm_profile": {"area": "housing", "jurisdiction": "california", "referral": "Referral"},
+        "answer": "escalate", "required_facts": [1],
+    }]))
+    output = selection_source.parent / "new" / "manifest.json"
+    with pytest.raises(ValueError, match="Frozen Intake split overlaps"):
+        freeze_heldout.freeze(selection_source, intake, output)
+    assert not output.parent.exists()
+
+
+def test_freezes_preserve_deterministic_versioned_cohorts(
+    selection_source: Path, frozen_manifest: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = selection_source
+    digest = sha256(source.read_bytes()).hexdigest()
+    monkeypatch.setattr(freeze_heldout, "FINQA_TEST_SHA256", digest)
+    monkeypatch.setattr(freeze_refinement_holdout, "FINQA_TEST_SHA256", digest)
+    intake = source.with_name("intake.json")
+    intake.write_text(json.dumps(json.loads(frozen_manifest.read_bytes())["intake"]))
+    paired = source.with_name("paired.json")
+    refinement = source.with_name("refinement.json")
+    duplicate = source.with_name("duplicate.json")
+
+    freeze_heldout.freeze(source, intake, paired)
+    freeze_heldout.freeze(source, intake, duplicate)
+    assert paired.read_bytes() == duplicate.read_bytes()
+    previous = HeldoutManifest.model_validate_json(paired.read_bytes())
+    assert previous.version == 2
+    assert previous.finqa_ids == tuple(f"SYN/{i}/page_1.pdf-1" for i in (48, 42, 8, 29, 71, 75))
+    with pytest.raises(FileExistsError):
+        freeze_heldout.freeze(source, intake, paired)
+
+    revision = freeze_refinement_holdout.freeze(source, paired, refinement)
+    artifact = HeldoutManifest.model_validate_json(refinement.read_bytes())
+    assert artifact.finqa_ids == tuple(f"SYN/{i}/page_1.pdf-1" for i in (50, 14, 65, 7))
+    assert artifact.intake == previous.intake
+    assert revision == "heldout-v2:" + sha256(refinement.read_bytes()).hexdigest()
+
+    alternate = source.with_name("alternate.json")
+    # An incomplete earlier manifest cannot remove the actual paired-study reserve.
+    # Reserve every non-paired addition case except two so an omission becomes observable.
+    paired_set = set(previous.finqa_ids)
+    withheld = tuple(
+        f"SYN/{i}/page_1.pdf-1" for i in range(0, 80, 2)
+        if f"SYN/{i}/page_1.pdf-1" not in paired_set and i not in {50, 14}
+    )
+    alternate.write_text(previous.model_copy(update={"finqa_ids": withheld}).model_dump_json())
+    freeze_refinement_holdout.freeze(source, alternate, source.with_name("alternate-result.json"))
+    alternative = HeldoutManifest.model_validate_json(
+        source.with_name("alternate-result.json").read_bytes()
+    )
+    assert set(alternative.finqa_ids).isdisjoint(paired_set)
+    assert set(alternative.finqa_ids[:2]) == {"SYN/50/page_1.pdf-1", "SYN/14/page_1.pdf-1"}
 
 
 @pytest.mark.parametrize("workflow", ["finqa", "intake"])
