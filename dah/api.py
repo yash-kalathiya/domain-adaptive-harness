@@ -7,24 +7,29 @@ from contextlib import asynccontextmanager, suppress
 from functools import partial
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
+from inspect import getsource, signature
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from pydantic import ValidationError
 
-from dah.benchmarks import Benchmarks, score
+from dah import engine
+from dah.benchmarks import Benchmarks, numeric, score
 from dah.contracts import (
     BENCHMARK_REVISION_HEADER,
     MODEL_REVISION_HEADER,
+    STUDY_PINS_HEADER,
     Result,
     RunConfig,
     RunRecord,
+    StudyPins,
     TraceEvent,
 )
 from dah.domain import manifest
-from dah.engine import PROMPT_REVISION, Execution, execute
+from dah.engine import Execution, execute
 from dah.model import Model, OpenAIModel
 from dah.scripted import fixture_model
 from dah.store import RunStore
@@ -42,12 +47,15 @@ def source_revision() -> str:
 
 
 SERVICE_REVISION = source_revision()
+SCORER_REVISION = sha256((getsource(numeric) + getsource(score)).encode()).hexdigest()
 
 
 def revisions(
     config: RunConfig,
     benchmarks: Benchmarks,
-    local_model: Model | None,
+    local_model: OpenAIModel | None,
+    *,
+    pinned: bool = False,
 ) -> dict[str, str]:
     bench = benchmarks.load(config)
     snapshot = {
@@ -56,9 +64,32 @@ def revisions(
         "model": local_model.revision
         if config.model_profile == "local" and local_model
         else "scripted-development-v1",
-        "prompt": PROMPT_REVISION,
+        "prompt": engine.PROMPT_REVISION,
         "adapter": manifest(config.workflow).version if config.arm == "A3" else "disabled",
     }
+
+    if pinned:
+        if (
+            config.harness != "python"
+            or config.arm not in {"A2", "A3"}
+            or (config.model_profile != "local" or local_model is None)
+        ):
+            raise ValueError("Study pins require the local model and Python A2 or A3")
+        if config.task_limit > len(bench.examples):
+            raise ValueError(
+                f"task_limit: expected {config.task_limit} cases, configured {len(bench.examples)}"
+            )
+        # Python's Execution.step delegates the output cap to the model method's default.
+        output_tokens = signature(local_model.complete).parameters["max_tokens"].default
+        snapshot.update(
+            model_name=local_model.name,
+            scorer=SCORER_REVISION,
+            model_calls=str(engine.STEP_LIMIT),
+            tool_calls=str(engine.TOOL_LIMIT),
+            context_bytes=str(engine.CONTEXT_BUDGET),
+            task_seconds=str(engine.TIME_LIMIT),
+            output_tokens=str(output_tokens),
+        )
 
     if config.harness == "deepseek":
         try:
@@ -73,10 +104,13 @@ async def execute_run(
     store: RunStore,
     run: RunRecord,
     benchmarks: Benchmarks,
-    local_model: Model | None,
+    local_model: OpenAIModel | None,
 ) -> None:
     config = run.config
-    if revisions(config, benchmarks, local_model) != run.revisions:
+    if (
+        revisions(config, benchmarks, local_model, pinned="scorer" in run.revisions)
+        != run.revisions
+    ):
         raise ValueError("The saved run configuration no longer matches the service")
     benchmark = benchmarks.load(config)
     for example in benchmark.examples[: config.task_limit]:
@@ -127,7 +161,7 @@ async def worker(
     store: RunStore,
     wake: asyncio.Event,
     benchmarks: Benchmarks,
-    local_model: Model | None,
+    local_model: OpenAIModel | None,
 ) -> None:
     while True:
         run = store.claim()
@@ -224,8 +258,9 @@ def create_app(
         request: Request,
         expected_benchmark: Annotated[str | None, Header(alias=BENCHMARK_REVISION_HEADER)] = None,
         expected_model: Annotated[str | None, Header(alias=MODEL_REVISION_HEADER)] = None,
+        study_pins: Annotated[str | None, Header(alias=STUDY_PINS_HEADER)] = None,
     ) -> RunRecord:
-        local_model: Model | None = request.app.state.local_model
+        local_model: OpenAIModel | None = request.app.state.local_model
         benchmarks: Benchmarks = request.app.state.benchmarks
         if config.model_profile == "local" and local_model is None:
             raise HTTPException(422, "Configure a local model profile first")
@@ -240,12 +275,23 @@ def create_app(
         ):
             raise HTTPException(422, "DeepSeek comparison supports local development A2 and A3")
         try:
-            snapshot = revisions(config, benchmarks, local_model)
+            pins = StudyPins.model_validate_json(study_pins) if study_pins is not None else None
+        except ValidationError as exc:
+            errors = "; ".join(
+                f"{'.'.join(map(str, error['loc'])) or 'header'}: {error['msg']}"
+                for error in exc.errors()
+            )
+            raise HTTPException(422, f"Invalid {STUDY_PINS_HEADER}: {errors}") from exc
+        try:
+            snapshot = revisions(config, benchmarks, local_model, pinned=pins is not None)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        mismatches = pins.mismatches(snapshot) if pins else []
         for name, expected in (("benchmark", expected_benchmark), ("model", expected_model)):
             if expected is not None and snapshot[name] != expected:
-                raise HTTPException(412, f"Configured {name} revision does not match the request")
+                mismatches.append(f"{name}: expected {expected!r}, configured {snapshot[name]!r}")
+        if mismatches:
+            raise HTTPException(412, "; ".join(mismatches))
         run = store.submit(config, snapshot)
         request.app.state.wake.set()
         return run

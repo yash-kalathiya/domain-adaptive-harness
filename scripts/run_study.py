@@ -9,8 +9,9 @@ from time import monotonic, sleep
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
-from dah.contracts import BENCHMARK_REVISION_HEADER, MODEL_REVISION_HEADER, RunRecord
+from dah.contracts import STUDY_PINS_HEADER, RunConfig, RunRecord, StudyPins
 
 
 def interval(successes: int, tasks: int) -> list[float] | None:
@@ -25,17 +26,18 @@ def interval(successes: int, tasks: int) -> list[float] | None:
 
 
 def measure(
-    client: httpx.Client, parameters: dict[str, Any], *, headers: dict[str, str] | None = None
+    client: httpx.Client, parameters: dict[str, Any], *, pins: StudyPins | None = None
 ) -> dict[str, Any]:
     started = monotonic()
+    headers = {STUDY_PINS_HEADER: pins.model_dump_json()} if pins else None
     response = client.post("/runs", json=parameters, headers=headers)
+    if pins and response.status_code in {412, 422}:
+        raise ValueError(f"{parameters['workflow']} {parameters['arm']} rejected: {response.text}")
     response.raise_for_status()
     job = response.json()
-    if headers is not None and any(
-        job["revisions"][key] != headers[header]
-        for key, header in (("benchmark", BENCHMARK_REVISION_HEADER), ("model", MODEL_REVISION_HEADER))
-    ):
-        raise ValueError(f"Evaluation Run {job['run_id']} used unexpected revisions")
+    submitted_revisions = job["revisions"] if pins else None
+    if pins:
+        check_run(job, parameters, pins)
     route = "/runs/" + job["run_id"]
     wait_limit = max(900, 150 * parameters["task_limit"])
     while job["status"] in {"queued", "running"}:
@@ -45,6 +47,12 @@ def measure(
         response = client.get(route)
         response.raise_for_status()
         job = response.json()
+    if pins:
+        check_run(job, parameters, pins)
+        if route != "/runs/" + job["run_id"]:
+            raise ValueError(f"Unexpected Evaluation Run ID for {route}")
+        if job["revisions"] != submitted_revisions:
+            raise ValueError(f"Evaluation Run {job['run_id']} changed its revision snapshot")
     response = client.get(route + "/results")
     response.raise_for_status()
     results = response.json()
@@ -94,6 +102,14 @@ def measure(
     return summary
 
 
+def check_run(job: dict[str, Any], parameters: dict[str, Any], pins: StudyPins) -> None:
+    record = RunRecord.model_validate(job)
+    if record.config != RunConfig.model_validate(parameters):
+        raise ValueError(f"Evaluation Run {record.run_id} used unexpected run settings")
+    if mismatches := pins.mismatches(record.revisions):
+        raise ValueError(f"Evaluation Run {record.run_id}: {'; '.join(mismatches)}")
+
+
 def pairs(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
     comparisons = {}
     for workflow in ("intake", "finqa"):
@@ -104,10 +120,17 @@ def pairs(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
         first, second = (RunRecord.model_validate(row["run"]) for row in (a2_run, a3_run))
         if (first.config.arm, second.config.arm) != ("A2", "A3"):
             raise ValueError(f"Expected A2 and A3 Evaluation Runs for {workflow}")
+        if first.revisions.get("adapter") != "disabled" or second.revisions.get("adapter") in {
+            "disabled",
+            None,
+        }:
+            raise ValueError(f"Expected the Domain Adapter only in A3 for {workflow}")
         if first.config.model_dump(exclude={"arm"}) != second.config.model_dump(exclude={"arm"}):
             raise ValueError(f"Unmatched run settings for {workflow}")
         first_revisions = {key: value for key, value in first.revisions.items() if key != "adapter"}
-        second_revisions = {key: value for key, value in second.revisions.items() if key != "adapter"}
+        second_revisions = {
+            key: value for key, value in second.revisions.items() if key != "adapter"
+        }
         if first_revisions != second_revisions:
             raise ValueError(f"Unmatched revisions for {workflow}")
         counts = tuple(len(row["case_results"]) for row in (a2_run, a3_run))
@@ -138,7 +161,7 @@ def study(
     selected_harness: str,
     *,
     count: int = 2,
-    headers: dict[str, str] | None = None,
+    study_pins: dict[tuple[str, str], StudyPins] | None = None,
 ) -> None:
     if mode in {"feasibility", "deepseek-comparison"}:
         candidate = "deepseek" if mode == "deepseek-comparison" else "langgraph"
@@ -191,20 +214,25 @@ def study(
     summary: dict[str, Any] = {"mode": mode, "runs": []}
     with httpx.Client(base_url=url, timeout=10, trust_env=False) as client:
         if mode == "paired":
-            if headers is None:
-                raise ValueError("Paired evaluation requires expected benchmark and model revisions")
+            expected_arms = {(str(config["workflow"]), str(config["arm"])) for config in configs}
+            if study_pins is None or study_pins.keys() != expected_arms:
+                raise ValueError("Paired evaluation requires study pins for every arm")
             schema = client.get("/openapi.json")
             schema.raise_for_status()
             parameters = schema.json()["paths"]["/runs"]["post"].get("parameters", [])
-            supported = {item["name"] for item in parameters if item["in"] == "header"}
-            if not headers.keys() <= supported:
-                raise ValueError("API does not support revision checks on Evaluation Run submission")
+            supported = {item["name"].lower() for item in parameters if item["in"] == "header"}
+            if STUDY_PINS_HEADER.lower() not in supported:
+                raise ValueError(
+                    "API does not support full study pins on Evaluation Run submission"
+                )
         for config in configs:
             summary["runs"].append(
                 measure(
                     client,
-                    {**config, "model_profile": "local", "seed": 42},
-                    headers=headers,
+                    {**config, "model_profile": "local", "seed": 42, "temperature": 0},
+                    pins=study_pins[(str(config["workflow"]), str(config["arm"]))]
+                    if study_pins is not None
+                    else None,
                 )
             )
             output.write_text(json.dumps(summary, indent=2) + "\n")
@@ -218,31 +246,75 @@ def study(
         output.write_text(json.dumps(summary, indent=2) + "\n")
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "mode",
-        choices=["feasibility", "deepseek-comparison", "format-smoke", "baselines", "pilot", "paired"],
+        choices=[
+            "feasibility",
+            "deepseek-comparison",
+            "format-smoke",
+            "baselines",
+            "pilot",
+            "paired",
+        ],
     )
     parser.add_argument("--url", default="http://127.0.0.1:18182")
     parser.add_argument("--harness", default="python", choices=["python", "langgraph"])
     parser.add_argument("--cases", type=int, help="Held-out cases per workflow for paired mode")
     parser.add_argument("--benchmark-revision", help="Expected heldout-v2 manifest revision")
     parser.add_argument("--model-revision", help="Expected local model revision")
+    parser.add_argument("--model-name", help="Expected served model name")
+    parser.add_argument("--prompt-revision", help="Expected prompt revision")
+    parser.add_argument("--scorer-revision", help="Expected evaluator scorer revision")
+    parser.add_argument(
+        "--intake-adapter-revision", help="Expected Intake Triage A3 adapter revision"
+    )
+    parser.add_argument("--finqa-adapter-revision", help="Expected FinQA A3 adapter revision")
+    for limit in ("model-calls", "tool-calls", "context-bytes", "task-seconds", "output-tokens"):
+        parser.add_argument(
+            f"--{limit}", type=int, help=f"Expected {limit.replace('-', ' ')} limit"
+        )
     parser.add_argument("--output", required=True, type=Path)
-    args = parser.parse_args()
-    headers = None
+    args = parser.parse_args(argv)
+    study_pins = None
+    pins = {
+        "benchmark": args.benchmark_revision,
+        "model": args.model_revision,
+        "model_name": args.model_name,
+        "prompt": args.prompt_revision,
+        "scorer": args.scorer_revision,
+        "model_calls": args.model_calls,
+        "tool_calls": args.tool_calls,
+        "context_bytes": args.context_bytes,
+        "task_seconds": args.task_seconds,
+        "output_tokens": args.output_tokens,
+    }
+    adapters = {"intake": args.intake_adapter_revision, "finqa": args.finqa_adapter_revision}
     if args.mode == "paired":
         if args.harness != "python" or args.cases is None or not 3 <= args.cases <= 200:
             parser.error("paired mode requires the Python harness and --cases between 3 and 200")
         if not re.fullmatch(r"heldout-v2:[0-9a-f]{64}", args.benchmark_revision or ""):
             parser.error("paired mode requires --benchmark-revision from the frozen manifest")
-        if not args.model_revision or args.model_revision == "local-unpinned":
+        if not args.model_revision or "unpinned" in args.model_revision:
             parser.error("paired mode requires --model-revision for the pinned local model")
-        headers = {
-            BENCHMARK_REVISION_HEADER: args.benchmark_revision,
-            MODEL_REVISION_HEADER: args.model_revision,
-        }
-    elif any(value is not None for value in (args.cases, args.benchmark_revision, args.model_revision)):
-        parser.error("--cases, --benchmark-revision, and --model-revision require paired mode")
-    study(args.url, args.mode, args.output, args.harness, count=args.cases or 2, headers=headers)
+        try:
+            study_pins = {}
+            for workflow, adapter in adapters.items():
+                if not adapter or not adapter.strip() or adapter == "disabled":
+                    parser.error(f"paired mode requires --{workflow}-adapter-revision for A3")
+                for arm in ("A2", "A3"):
+                    study_pins[workflow, arm] = StudyPins.model_validate(
+                        {**pins, "adapter": adapter if arm == "A3" else "disabled"}
+                    )
+        except ValidationError as exc:
+            parser.error(f"paired mode requires valid pins for all serving settings:\n{exc}")
+    elif any(value is not None for value in (args.cases, *pins.values(), *adapters.values())):
+        parser.error("--cases and study pin options require paired mode")
+    study(
+        args.url, args.mode, args.output, args.harness, count=args.cases or 2, study_pins=study_pins
+    )
+
+
+if __name__ == "__main__":
+    main()

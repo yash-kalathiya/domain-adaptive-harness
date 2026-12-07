@@ -63,13 +63,34 @@ and the frozen manifest above. Use the same application revision for all four
 runs. The held-out comparisons use Python, seed 42, temperature 0, the 1,024-token
 output cap, up to 15 model calls and 10 tool calls, a 6,500-byte request context
 budget, and a 120-second task deadline. The service records the build, prompt,
-and adapter revisions. The runner checks the pinned model and manifest before
-queueing each run and rejects mismatched snapshots or task IDs.
+and adapter revisions. The published runs predate the full preflight below.
+
+For new runs, declare the expected settings independently of the serving API.
+The paired runner requires a service that supports `X-DAH-Study-Pins`. Before
+queueing each Evaluation Run, the API compares the declared model name and
+revision, manifest, prompt, Domain Adapter, budgets, and scorer to its resolved
+configuration. A2 expects `disabled`; A3 expects the workflow's declared
+adapter revision. A mismatch returns HTTP 412 with the field and both values;
+an incomplete or malformed pin set returns HTTP 422. The runner also checks
+each arm's returned configuration and revisions at submission and completion,
+and rejects unmatched paired snapshots or task IDs.
+
+The example below gives the protocol pins for this checkout. The scorer
+revision is the SHA-256 of the concatenated `numeric` and `score` function
+sources in `dah/benchmarks.py`. Set `DAH_MODEL_REVISION` to the intended weights
+and runtime revision; the API checks the configured value and does not attest
+to the weights loaded by the inference server.
 
 ```sh
 manifest_digest=$(sha256sum "$DAH_HELDOUT_MANIFEST" | cut -d' ' -f1)
 uv run --locked python -m scripts.run_study paired --cases 6 \
   --benchmark-revision "heldout-v2:$manifest_digest" \
   --model-revision "$DAH_MODEL_REVISION" \
+  --model-name qwen3-4b \
+  --prompt-revision pilot-6 \
+  --intake-adapter-revision intake-1 --finqa-adapter-revision finqa-3 \
+  --scorer-revision 0ce23439b49a18b2fc9c899d09bb50f1e94e57c74aea6506537a79e3183dc47c \
+  --model-calls 15 --tool-calls 10 --context-bytes 6500 \
+  --task-seconds 120 --output-tokens 1024 \
   --output data/python-paired.json
 ```
