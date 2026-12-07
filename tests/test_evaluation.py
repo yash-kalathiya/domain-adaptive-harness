@@ -12,8 +12,6 @@ from dah.benchmarks import FINQA_IDS
 from dah.contracts import Candidate
 
 pytestmark = pytest.mark.anyio
-# Keep legacy imports from this module working for the sibling evaluation tests.
-__all__ = ["api", "reply", "tool_reply"]
 
 
 async def test_interrupted_job_has_a_terminal_record_after_restart(

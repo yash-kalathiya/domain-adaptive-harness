@@ -5,7 +5,8 @@ from threading import Event
 
 import httpx
 import pytest
-from test_evaluation import api, reply
+from runtime_acceptance import connect as api
+from runtime_acceptance import json_reply as reply
 
 pytestmark = pytest.mark.anyio
 

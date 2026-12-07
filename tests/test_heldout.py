@@ -5,7 +5,9 @@ from pathlib import Path
 import httpx
 import pytest
 from conftest import complete
-from test_evaluation import api, reply, tool_reply
+from runtime_acceptance import connect as api
+from runtime_acceptance import json_reply as reply
+from runtime_acceptance import tool_reply
 
 from dah.heldout import HeldoutManifest
 from scripts import freeze_heldout, freeze_refinement_holdout
