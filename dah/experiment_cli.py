@@ -2,6 +2,8 @@
 
 import argparse
 import asyncio
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import httpx
@@ -17,8 +19,8 @@ def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     commands = root.add_subparsers(dest="command", required=True)
     proposal = commands.add_parser("propose", help="One development-only proposal, then freeze")
-    proposal.add_argument("--development-record", type=Path, required=True)
-    proposal.add_argument("--development-results", type=Path, required=True)
+    proposal.add_argument("--development-database", type=Path, required=True)
+    proposal.add_argument("--development-run", required=True)
     proposal.add_argument("--evaluation-config", type=Path, required=True)
     proposal.add_argument("--benchmark-revision", required=True)
     proposal.add_argument("--evaluator-revision", required=True)
@@ -35,6 +37,24 @@ def parser() -> argparse.ArgumentParser:
     return root
 
 
+def saved_development(database: Path, run_id: str) -> tuple[RunRecord, list[Result]]:
+    with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT record FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            raise ValueError("Development Evaluation Run not found")
+        record = RunRecord.model_validate_json(row[0])
+        results = [
+            Result.model_validate_json(item[0])
+            for item in db.execute(
+                "SELECT result FROM artifacts WHERE run_id=? ORDER BY rowid", (run_id,)
+            )
+        ]
+    if record.run_id != run_id or len(results) != record.config.task_limit:
+        raise ValueError("Development Evaluation Run does not have its full result cohort")
+    return record, results
+
+
 async def run(args: argparse.Namespace) -> None:
     # Refuse replacement before model calls or any benchmark I/O.
     with args.output.open("x") as output:
@@ -42,9 +62,10 @@ async def run(args: argparse.Namespace) -> None:
             model = OpenAIModel(args.model_url, args.model_name, args.model_revision, client)
             if args.command == "propose":
                 arm: Arm = TypeAdapter(Arm).validate_python(args.baseline_arm)
+                record, results = saved_development(args.development_database, args.development_run)
                 artifact = await propose(
-                    RunRecord.model_validate_json(args.development_record.read_bytes()),
-                    TypeAdapter(list[Result]).validate_json(args.development_results.read_bytes()),
+                    record,
+                    results,
                     model,
                     RunConfig.model_validate_json(args.evaluation_config.read_bytes()),
                     benchmark_revision=args.benchmark_revision,

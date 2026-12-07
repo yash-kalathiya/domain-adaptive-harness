@@ -9,9 +9,9 @@ formats are unchanged.
 1. Predeclare an independent, untouched heldout-v2 selection locally, using the
    existing held-out manifest format. Record its revision without exposing its
    questions, answers, or results to the proposer. Do not use pilot holdout data.
-2. Complete one development A3 run with the current versioned adapter. Export
-   `/runs/ID` and `/runs/ID/results` to local JSON files. Never supply held-out
-   exports. The operator is responsible for export provenance/completeness.
+2. Complete one development A3 run with the current versioned adapter. Supply
+   its SQLite database and run ID. The CLI reads the record and complete result
+   cohort in one read-only transaction. It does not read traces or load a benchmark.
 3. Run `propose` against a pinned, locally served **open-weight** model. The
    operator must verify the served weights and revision; a loopback URL or model
    name alone cannot prove that weights are open. There is exactly one call,
@@ -24,7 +24,7 @@ formats are unchanged.
    artifact **before** any evaluation benchmark is loaded. It pins the complete
    evaluation config, baseline arm, both adapters, source revision, declared
    model revisions, benchmark revision, and development provenance. The digest
-   detects accidental changes, not malicious rewriting or falsified exports.
+   detects accidental changes, not malicious rewriting or database tampering.
 5. In a separate process, `evaluate` verifies the freeze and only then loads the
    independent selection. It has no proposer or refinement callback. Both arms
    see the same ordered tasks, seed, temperature, model, harness, and budgets;
@@ -41,13 +41,15 @@ not enforced by a global experiment registry.
 
 ## Reproduce locally
 
-From the final code checkout, use the locked Python environment. Keep exports, manifests, freeze files, and reports
-out of version control.
+From the final code checkout, use the locked Python environment. Keep run
+databases, manifests, freeze files, and reports out of version control.
 
 For the FinQA study, `python -m scripts.freeze_refinement_holdout` reserves
 two addition and two subtraction cases from distinct reports, excluding the
 development cases, earlier pilot reserve, and all reports from the paired
 study. Run `--help` for the pinned corpus, earlier manifest, and output flags.
+The shared manifest schema still requires Intake rows. The script copies those
+rows unchanged; they affect the manifest digest but are not evaluated here.
 
 Create `evaluation-config.json` with the unchanged `RunConfig` schema, for example:
 
@@ -61,7 +63,7 @@ to `heldout-v2:` followed by the SHA-256 of the independently prepared manifest.
 
 ```bash
 uv run --locked python -m dah.experiment_cli propose \
-  --development-record data/dev-record.json --development-results data/dev-results.json \
+  --development-database data/runs.sqlite3 --development-run "$DEVELOPMENT_RUN_ID" \
   --evaluation-config data/evaluation-config.json --benchmark-revision "$REVISION" \
   --evaluator-revision "$EVALUATOR_REVISION" \
   --model-url http://127.0.0.1:8001/v1 --model-name "$PROPOSER_NAME" \

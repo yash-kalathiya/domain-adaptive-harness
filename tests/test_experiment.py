@@ -277,14 +277,20 @@ def test_local_cli_freezes_without_loading_any_benchmark(
         raise AssertionError("Proposer must not load any benchmark")
 
     monkeypatch.setattr("dah.experiment_cli.Benchmarks", forbidden)
-    (tmp_path / "record.json").write_text(development().model_dump_json())
-    (tmp_path / "results.json").write_text(json.dumps([failure().model_dump()]))
+    from dah.store import RunStore
+
+    database = tmp_path / "development.sqlite3"
+    store = RunStore(database)
+    dev = development()
+    saved = store.submit(dev.config.model_copy(update={"task_limit": 1}), dev.revisions)
+    store.save(saved.run_id, failure(), [])
+    store.finish(saved.run_id, "completed")
+    store.close()
     (tmp_path / "config.json").write_text(RunConfig(
         workflow="finqa", split="heldout", model_profile="local",
     ).model_dump_json())
     args = parser().parse_args([
-        "propose", "--development-record", str(tmp_path / "record.json"),
-        "--development-results", str(tmp_path / "results.json"),
+        "propose", "--development-database", str(database), "--development-run", saved.run_id,
         "--evaluation-config", str(tmp_path / "config.json"),
         "--benchmark-revision", REVISION, "--evaluator-revision", "synthetic-evaluator-pinned",
         "--model-url", "http://127.0.0.1:8001/v1", "--model-name", "synthetic-open-weight",
