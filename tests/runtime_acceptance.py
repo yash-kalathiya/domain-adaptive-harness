@@ -22,21 +22,11 @@ ACCEPTANCE_HARNESSES: tuple[Harness, ...] = ("python", "langgraph")
 def json_reply(
     content: dict[str, object],
     *,
-    finish_reason: str = "stop",
+    reason: str = "stop",
     usage: dict[str, int] | None = None,
 ) -> httpx.Response:
     """Build a synthetic OpenAI Chat Completions JSON response."""
-    payload: dict[str, object] = {
-        "choices": [
-            {
-                "finish_reason": finish_reason,
-                "message": {"role": "assistant", "content": json.dumps(content)},
-            }
-        ]
-    }
-    if usage is not None:
-        payload["usage"] = usage
-    return httpx.Response(200, json=payload)
+    return text_reply(json.dumps(content), finish_reason=reason, usage=usage)
 
 
 def text_reply(
@@ -116,22 +106,20 @@ def write_synthetic_finqa_dev(directory: Path) -> Path:
 class RecordedHTTPExchange:
     """Captured model HTTP requests alongside scripted replies."""
 
-    handler: Callable[[httpx.Request, int], httpx.Response]
+    handler: Callable[[int], httpx.Response]
     requests: list[dict[str, Any]] = field(default_factory=list)
-    raw_bodies: list[bytes] = field(default_factory=list)
 
     def as_transport(self) -> httpx.MockTransport:
         def dispatch(request: httpx.Request) -> httpx.Response:
             index = len(self.requests)
-            self.raw_bodies.append(request.content)
             self.requests.append(json.loads(request.content))
-            return self.handler(request, index)
+            return self.handler(index)
 
         return httpx.MockTransport(dispatch)
 
 
 @asynccontextmanager
-async def runtime_client(
+async def connect(
     database: Path,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> AsyncIterator[httpx.AsyncClient]:
@@ -161,14 +149,12 @@ async def submit_run(
     return record
 
 
-async def wait_run(
+async def complete(
     client: httpx.AsyncClient,
     run_id: str,
-    *,
-    timeout_seconds: float = 5.0,
 ) -> dict[str, Any]:
     """Poll GET /runs/{run_id} until the Evaluation Run leaves queued/running."""
-    async with asyncio.timeout(timeout_seconds):
+    async with asyncio.timeout(5):
         while True:
             response = await client.get(f"/runs/{run_id}")
             response.raise_for_status()

@@ -10,7 +10,9 @@ Earlier pilot reporting in [the milestone results](milestone-results.md) kept th
 
 [`tests/runtime_acceptance.py`](../tests/runtime_acceptance.py) and [`tests/test_runtime_acceptance.py`](../tests/test_runtime_acceptance.py) provide a reusable, deterministic pytest HTTP acceptance suite driven through `POST /runs`, `GET /runs/{run_id}`, `GET /runs/{run_id}/results`, and `GET /runs/{run_id}/traces` against `create_app(..., model_transport=...)` with `httpx.MockTransport` and synthetic `dev.json` FinQA fixtures (zero network access, zero model weights, and zero private dataset reads).
 
-The suite covers both **Intake Triage** (`intake`) and **FinQA** (`finqa`) workflows across both `python` and `langgraph` (`56` test cases total). It exercises the real LangGraph scheduler with scripted model replies. The parity claims are limited to the tested contract, not independent orchestration or real-model equivalence.
+The suite covers both **Intake Triage** (`intake`) and **FinQA** (`finqa`) workflows across both `python` and `langgraph` (58 test cases total). It exercises the real LangGraph scheduler with scripted model replies and shares ASGI setup and terminal-status polling with the evaluation tests. The parity claims are limited to the tested contract, not independent orchestration or real-model equivalence.
+
+The `fixture` profile has hand-authored replies for the eight synthetic Intake development task IDs. Neither the firm rule gate nor evaluator gold generates these replies. A3 still exercises the real gate tool and verifier. An unknown Intake task ID has no scripted reply and yields a task error without releasing a candidate; the fixture profile does not support held-out runs.
 
 - **HTTP lifecycle (`submit` / `status` / `results` / `traces`)**: Verifies HTTP `202` queued submission, completion polling, `Result` scoring/usage/latency fields, and ordered `TraceEvent` capture (`configuration`, `model_start`, `model`, `tool`, `verification`, `terminal`) under both `local` (mocked HTTP) and `fixture` profiles.
 - **Budgets and deadlines**:
@@ -22,7 +24,7 @@ The suite covers both **Intake Triage** (`intake`) and **FinQA** (`finqa`) workf
 - **One verifier revision (`A3`)**: Covers both recovery on the single `"Independent verification failed. Revise once."` turn (`verification: "passed"`, `score: {"correct": true, "grounded": true}`) and second rejection (`status: "unresolved"`, `verification: "failed"`, `candidate: null`, `[False, False]` trace events).
 - **One format retry (`A2` and `A3`)**: Covers both recovery and second failure across `intake` and `finqa`, verifying that the retry request strips `tools` and `tool_choice`, enables `response_format` `json_schema` for `Candidate`, preserves `calculation_provenance` on `finqa` `A3`, and emits at most one `format_retry` trace event.
 - **Accepted result release**: Confirms mid-run `GET /runs/{run_id}/results` returns `[]` while a rejected candidate is awaiting verifier revision (even as `/traces` records the active failure event), confirms `candidate` remains `null` on unresolved/exhausted/error outcomes and incomplete `decline` payloads, and confirms valid `intake` `decline` outputs enforce `requires_review: true` with `reason` and `referral`.
-- **Matched parity**: Runs identical multi-turn HTTP scripts (`tool` -> `format_retry` -> `verification` fail -> `verification` pass) through `python` and `langgraph` in both workflows and asserts identical `status`, `candidate`, `verification`, `score`, `usage`, and trace event sequences.
+- **Matched parity**: Runs identical multi-turn HTTP scripts (`tool` -> `format_retry` -> `verification` fail -> `verification` pass) through `python` and `langgraph` in both workflows. Compares decoded model request bodies (including messages, tools, and response format), `status`, `candidate`, `verification`, `score`, `usage`, and trace event sequences.
 
 Run the acceptance suite and repository checks with:
 
@@ -39,7 +41,7 @@ uv run --offline --locked --group comparison mypy dah scripts tests
 | --- | --- | --- |
 | HTTP `submit`/`status`/`results`/`traces` | Full parity | Identical `RunRecord`, `Result`, and `TraceEvent` lifecycle for `intake` and `finqa`. |
 | Supported workflows, splits, arms, profiles | Same API guards | The API applies the same workflow and split restrictions to Python and LangGraph. The new comparison exercises development fixtures, not every configuration. DeepSeek is restricted to local development A2/A3. |
-| Model request format & tool allowlists | Full parity | Uses shared `Execution.step()`, `OpenAIModel`, `tool_registry()`, `prompt()`, and `Domain Adapter` manifests. |
+| Model request format & tool allowlists | Matched in tested paths | The multi-turn parity test compares decoded requests from the shared execution and model code. |
 | LangSmith tracing | Disabled in the graph path | `execute()` wraps `graph.ainvoke(...)` in `langsmith.tracing_context(enabled=False)`; this is not a general network isolation guarantee. |
 | Budgets (`STEP_LIMIT`, `TOOL_LIMIT`, `CONTEXT_BUDGET`, `length`, `TIME_LIMIT`) | Full parity | Enforced inside `Execution` and `asyncio.timeout(TIME_LIMIT)`; `recursion_limit = STEP_LIMIT + 2` allows clean `exhausted` termination. |
 | One format retry & one verifier revision | Full parity | Identical `format_retry` and `verification` branching and trace output across both workflows. |
@@ -58,7 +60,7 @@ uv run --offline --locked --group comparison mypy dah scripts tests
 
 | Scope | Estimated effort | Work involved |
 | --- | --- | --- |
-| **Current HTTP acceptance parity** | **0 days (already integrated)** | `langgraph==1.2.25` is already pinned and passes all 56 HTTP acceptance checks across both workflows. |
+| **Current HTTP acceptance parity** | **0 days (already integrated)** | `langgraph==1.2.25` is already pinned; the tested HTTP contract matches across both workflows. |
 | **Observability & CLI parity** | **0.5–1 day** | Record `version("langgraph")` under `revisions["runtime"]` in `dah/api.py`, catch `GraphRecursionError` as `"exhausted"`/`"error"` in `dah/engine.py`, and allow `--harness langgraph` in `scripts/run_study.py paired`. |
 | **Idiomatic multi-node `StateGraph`** | **2–4 days** | Split `"advance"` into explicit `model`, `tools`, `format_retry`, and `verifier` nodes with typed state channels while preserving `OpenAIModel` request payloads, budgets, and `RunStore.append()` active-event streaming. |
 | **Checkpointed mid-task resumption** | **3–5 days** | Wire SQLite-backed LangGraph checkpointing with `RunStore.recover()` and idempotent trace/tool replay guards (requires revisiting [ADR 0002](adr/0002-expose-the-pipeline-through-http.md) restart semantics). |
