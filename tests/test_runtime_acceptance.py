@@ -30,6 +30,12 @@ pytestmark = pytest.mark.anyio
 WORKFLOWS: tuple[Workflow, ...] = ("intake", "finqa")
 
 
+@pytest.fixture(autouse=True)
+def isolate_acceptance_corpora(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DAH_HELDOUT_MANIFEST", raising=False)
+    monkeypatch.setenv("DAH_FINQA", str(tmp_path / "finqa"))
+
+
 def _configure_env(
     workflow: Workflow,
     tmp_path: Path,
@@ -40,7 +46,6 @@ def _configure_env(
     if workflow == "finqa":
         finqa_dir.mkdir(parents=True, exist_ok=True)
         write_synthetic_finqa_dev(finqa_dir)
-        monkeypatch.setenv("DAH_FINQA", str(finqa_dir))
     return tmp_path / "runs.sqlite3"
 
 
