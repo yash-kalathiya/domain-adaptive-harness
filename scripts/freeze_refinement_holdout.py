@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pydantic import TypeAdapter
 
+from dah import benchmarks
 from dah.benchmarks import FINQA_TEST_SHA256, FinQARow, FinQASelection, validate_intake_holdout
 from dah.heldout import HeldoutManifest
 
@@ -16,9 +17,11 @@ def freeze(source: Path, prior: Path, output: Path) -> str:
     old = HeldoutManifest.model_validate_json(prior.read_bytes())
     if sha256(corpus).hexdigest() != FINQA_TEST_SHA256 or old.finqa_source_sha256 != FINQA_TEST_SHA256:
         raise ValueError("Expected the pinned FinQA corpus and prior manifest")
+    if old.finqa_ids != benchmarks.FINQA_PAIRED_IDS:
+        raise ValueError("Expected the canonical paired FinQA cohort in the prior manifest")
     rows = TypeAdapter(list[FinQARow]).validate_json(corpus)
     validate_intake_holdout(old.intake)
-    selected = FinQASelection.from_rows(rows).refinement_cases(old.finqa_ids)
+    selected = FinQASelection.from_rows(rows).refinement_cases()
     # The manifest schema requires Intake rows, but the refinement study evaluates only FinQA.
     manifest = HeldoutManifest(
         version=2, finqa_source_sha256=FINQA_TEST_SHA256, finqa_ids=selected, intake=old.intake

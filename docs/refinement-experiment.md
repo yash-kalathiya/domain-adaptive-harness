@@ -34,7 +34,7 @@ formats are unchanged.
 
 Task IDs are checked against the saved development results. The evaluator also
 requires the pinned FinQA test corpus and independently excludes the known
-development cases, pilot reserve, and deterministic paired-study cases, including
+development cases, recorded pilot reserve, and recorded paired-study cases, including
 other questions from the same source reports. Rehashing a replacement manifest
 does not bypass those checks. Operators must still account for any exposure
 outside those recorded cohorts, including possible model pretraining. Do not
@@ -51,6 +51,8 @@ For the FinQA study, `python -m scripts.freeze_refinement_holdout` reserves
 two addition and two subtraction cases from distinct reports, excluding the
 development cases, earlier pilot reserve, and all reports from the paired
 study. Run `--help` for the pinned corpus, earlier manifest, and output flags.
+The prior manifest must contain the canonical paired FinQA cohort. The freezer
+and evaluator both use the same recorded membership, independent of parser changes.
 The shared manifest schema still requires Intake rows. The script copies those
 rows unchanged; they affect the manifest digest but are not evaluated here.
 

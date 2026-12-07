@@ -111,6 +111,9 @@ def check_run(job: dict[str, Any], parameters: dict[str, Any], pins: StudyPins) 
 
 
 def pairs(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    builds = {row["run"]["revisions"].get("service") for row in rows}
+    if len(builds) != 1 or not all(isinstance(build, str) and build.strip() for build in builds):
+        raise ValueError("Paired results require one service revision for all runs")
     comparisons = {}
     for workflow in ("intake", "finqa"):
         matching = [run for run in rows if run["run"]["config"]["workflow"] == workflow]
@@ -217,6 +220,8 @@ def study(
             expected_arms = {(str(config["workflow"]), str(config["arm"])) for config in configs}
             if study_pins is None or study_pins.keys() != expected_arms:
                 raise ValueError("Paired evaluation requires study pins for every arm")
+            if len({pins.service for pins in study_pins.values()}) != 1:
+                raise ValueError("Paired evaluation requires one service revision for all arms")
             schema = client.get("/openapi.json")
             schema.raise_for_status()
             parameters = schema.json()["paths"]["/runs"]["post"].get("parameters", [])
@@ -262,6 +267,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--url", default="http://127.0.0.1:18182")
     parser.add_argument("--harness", default="python", choices=["python", "langgraph"])
     parser.add_argument("--cases", type=int, help="Held-out cases per workflow for paired mode")
+    parser.add_argument("--service-revision", help="Expected service revision for all four runs")
     parser.add_argument("--benchmark-revision", help="Expected heldout-v2 manifest revision")
     parser.add_argument("--model-revision", help="Expected local model revision")
     parser.add_argument("--model-name", help="Expected served model name")
@@ -279,6 +285,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     study_pins = None
     pins = {
+        "service": args.service_revision,
         "benchmark": args.benchmark_revision,
         "model": args.model_revision,
         "model_name": args.model_name,
@@ -296,8 +303,7 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("paired mode requires the Python harness and --cases between 3 and 200")
         if not re.fullmatch(r"heldout-v2:[0-9a-f]{64}", args.benchmark_revision or ""):
             parser.error("paired mode requires --benchmark-revision from the frozen manifest")
-        if not args.model_revision or "unpinned" in args.model_revision:
-            parser.error("paired mode requires --model-revision for the pinned local model")
+
         try:
             study_pins = {}
             for workflow, adapter in adapters.items():

@@ -5,10 +5,100 @@ import httpx
 import pytest
 from conftest import complete, connect
 
-from dah.api import create_app
+from dah import domain
+from dah.api import SERVICE_REVISION, create_app, pinned_adapter, pinned_prompt
 from scripts import run_study
 
 pytestmark = pytest.mark.anyio
+
+
+def intake_pins(arm: str) -> dict[str, str | int]:
+    return {
+        "service": SERVICE_REVISION,
+        "benchmark": "intake-development-2",
+        "model": "fixture-checkpoint",
+        "model_name": "fixture-model",
+        "prompt": pinned_prompt(),
+        "scorer": "0ce23439b49a18b2fc9c899d09bb50f1e94e57c74aea6506537a79e3183dc47c",
+        "model_calls": 15,
+        "tool_calls": 10,
+        "context_bytes": 6500,
+        "task_seconds": 120,
+        "output_tokens": 1024,
+        "adapter": pinned_adapter("intake") if arm == "A3" else "disabled",
+    }
+
+
+@pytest.mark.parametrize("revision", [None, "LOCAL-UNPINNED", "local-placeholder"])
+async def test_placeholder_model_cannot_be_used_as_study_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revision: str | None
+) -> None:
+    monkeypatch.setenv("DAH_FINQA", str(tmp_path / "no-private-data"))
+    monkeypatch.delenv("DAH_HELDOUT_MANIFEST", raising=False)
+    monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("DAH_MODEL_NAME", "fixture-model")
+    if revision is None:
+        monkeypatch.delenv("DAH_MODEL_REVISION", raising=False)
+    else:
+        monkeypatch.setenv("DAH_MODEL_REVISION", revision)
+    configured = revision or "local-unpinned"
+    requests: list[httpx.Request] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{}'}}]})
+
+    app = create_app(tmp_path / "runs.sqlite3", model_transport=httpx.MockTransport(reply))
+    config = {"workflow": "intake", "arm": "A2", "model_profile": "local", "task_limit": 1}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        response = await client.post(
+            "/runs",
+            json=config,
+            headers={"X-DAH-Study-Pins": json.dumps(intake_pins("A2") | {"model": configured})},
+        )
+        assert response.status_code == 422, response.text
+        assert "model" in response.json()["detail"]
+        assert app.state.store.db.execute("SELECT 1 FROM runs").fetchall() == []
+        assert not requests
+
+        for headers in ({}, {"X-DAH-Model-Revision": configured}):
+            ordinary = await client.post("/runs", json=config, headers=headers)
+            assert ordinary.status_code == 202, ordinary.text
+            assert (await complete(client, ordinary.json()["run_id"]))["status"] == "completed"
+
+
+@pytest.mark.parametrize("changed", ["prompt", "adapter"])
+async def test_same_version_content_drift_is_rejected_before_queueing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    monkeypatch.setenv("DAH_FINQA", str(tmp_path / "no-private-data"))
+    monkeypatch.delenv("DAH_HELDOUT_MANIFEST", raising=False)
+    monkeypatch.setenv("DAH_MODEL_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("DAH_MODEL_NAME", "fixture-model")
+    monkeypatch.setenv("DAH_MODEL_REVISION", "fixture-checkpoint")
+    pins = intake_pins("A3")
+    if changed == "prompt":
+        monkeypatch.setattr(domain, "prompt", lambda *_: "Different prompt, same version")
+    else:
+        original = domain.manifest
+        monkeypatch.setattr(domain, "manifest", lambda workflow: original(workflow).model_copy(
+            update={"skill": "Different skill, same version"},
+        ))
+
+    def forbidden(_: httpx.Request) -> httpx.Response:
+        raise AssertionError("A rejected run must not call the model")
+
+    async with connect(tmp_path / "runs.sqlite3", httpx.MockTransport(forbidden)) as client:
+        response = await client.post(
+            "/runs",
+            json={"workflow": "intake", "arm": "A3", "model_profile": "local", "task_limit": 1},
+            headers={"X-DAH-Study-Pins": json.dumps(pins)},
+        )
+        assert response.status_code == 412, response.text
+        assert changed in response.json()["detail"]
 
 
 async def test_fixture_results_and_trace_survive_reconnection_and_restart(tmp_path: Path) -> None:
@@ -74,6 +164,7 @@ async def test_incomplete_study_header_does_not_fall_back_to_unpinned_submission
     ("arm", "field", "wrong"),
     [
         ("A2", "benchmark", "old-cohort"),
+        ("A2", "service", "other-build"),
         ("A2", "model", "old-checkpoint"),
         ("A2", "model_name", "other-model"),
         ("A2", "prompt", "old-prompt"),
@@ -111,19 +202,7 @@ async def test_study_preflight_must_match_serving_configuration(
         )
 
     app = create_app(tmp_path / "runs.sqlite3", model_transport=httpx.MockTransport(reply))
-    pins = {
-        "benchmark": "intake-development-2",
-        "model": "fixture-checkpoint",
-        "model_name": "fixture-model",
-        "prompt": "pilot-6",
-        "scorer": "0ce23439b49a18b2fc9c899d09bb50f1e94e57c74aea6506537a79e3183dc47c",
-        "model_calls": 15,
-        "tool_calls": 10,
-        "context_bytes": 6500,
-        "task_seconds": 120,
-        "output_tokens": 1024,
-        "adapter": "intake-1" if arm == "A3" else "disabled",
-    }
+    pins = intake_pins(arm)
     config = {"workflow": "intake", "arm": arm, "model_profile": "local", "task_limit": 1}
     async with (
         app.router.lifespan_context(app),
@@ -151,7 +230,9 @@ async def test_study_preflight_must_match_serving_configuration(
         assert all(json.loads(request.content)["max_tokens"] == 1024 for request in requests)
 
 
-@pytest.mark.parametrize("drift", [None, "old-service", "post-run-adapter"])
+@pytest.mark.parametrize(
+    "drift", [None, "old-service", "post-run-adapter", "second-workflow-service", "missing-service"]
+)
 def test_paired_runner_submits_arm_specific_pins_and_rechecks_final_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: str | None
 ) -> None:
@@ -172,6 +253,7 @@ def test_paired_runner_submits_arm_specific_pins_and_rechecks_final_record(
             pins = json.loads(request.headers["X-DAH-Study-Pins"])
             submissions.append(pins["adapter"])
             assert pins == {
+                "service": "intended-service",
                 "benchmark": benchmark,
                 "model": "checkpoint",
                 "model_name": "fixture-model",
@@ -186,6 +268,11 @@ def test_paired_runner_submits_arm_specific_pins_and_rechecks_final_record(
             }
             run_id = str(len(jobs))
             revisions = {key: str(value) for key, value in pins.items()}
+            if config["workflow"] == "finqa":
+                if drift == "second-workflow-service":
+                    revisions["service"] = "other-build"
+                elif drift == "missing-service":
+                    del revisions["service"]
             job: dict[str, object] = {
                 "run_id": run_id,
                 "config": config,
@@ -227,6 +314,8 @@ def test_paired_runner_submits_arm_specific_pins_and_rechecks_final_record(
         str(output),
         "--cases",
         "3",
+        "--service-revision",
+        "intended-service",
         "--benchmark-revision",
         benchmark,
         "--model-revision",
@@ -262,7 +351,16 @@ def test_paired_runner_submits_arm_specific_pins_and_rechecks_final_record(
             run_study.main(argv)
         assert submissions == expected_adapters[:2]
         assert "paired" not in json.loads(output.read_text())
+    elif drift in {"second-workflow-service", "missing-service"}:
+        with pytest.raises(ValueError, match="service.*intended-service.*(other-build|None)"):
+            run_study.main(argv)
+        assert submissions == expected_adapters[:3]
+        assert "paired" not in json.loads(output.read_text())
     else:
         run_study.main(argv)
         assert submissions == expected_adapters
-        assert set(json.loads(output.read_text())["paired"]) == {"intake", "finqa"}
+        report = json.loads(output.read_text())
+        assert set(report["paired"]) == {"intake", "finqa"}
+        assert [row["run"]["revisions"]["service"] for row in report["runs"]] == [
+            "intended-service"
+        ] * 4

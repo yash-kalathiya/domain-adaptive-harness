@@ -15,7 +15,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dah.api import source_revision
-from dah.benchmarks import Benchmark, finqa_known_cases, score, validate_refinement_cases
+from dah.benchmarks import Benchmark, finqa_refinement_reserve, score, validate_refinement_cases
 from dah.contracts import Arm, Result, RunConfig, RunRecord, TraceEvent
 from dah.domain import AdapterManifest, manifest
 from dah.engine import Execution, execute
@@ -202,7 +202,7 @@ async def evaluate(
         raise ValueError("Independent evaluation benchmark revision mismatch")
     examples = benchmark.examples[:frozen.config.task_limit]
     ids = [example.prepared.task.task_id for example in benchmark.examples]
-    validate_refinement_cases(ids, finqa_known_cases())
+    validate_refinement_cases(ids, finqa_refinement_reserve())
     if (not examples or len(set(ids)) != len(ids)
             or set(map(digest, ids)).intersection(frozen.development_ids)
             or any(example.prepared.task.domain != frozen.config.workflow

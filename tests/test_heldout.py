@@ -71,30 +71,6 @@ def frozen_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return manifest
 
 
-@pytest.fixture
-def selection_source(tmp_path: Path) -> Path:
-    rows = [
-        {
-            "id": f"SYN/{index}/page_1.pdf-1",
-            "pre_text": [], "post_text": [],
-            "table": [["metric", "2024", "2023"], ["Revenue", "80", "20"]],
-            "qa": {
-                "question": "What was the change in Revenue?" if index % 2 else
-                            "What was the sum of Revenue?",
-                "exe_ans": "60" if index % 2 else "100",
-                "program": "subtract(80, 20)" if index % 2 else "add(80, 20)",
-                "gold_inds": {"table_1": "Revenue"},
-            },
-        }
-        for index in range(80)
-    ]
-    directory = tmp_path / "selection"
-    directory.mkdir()
-    source = directory / "test.json"
-    source.write_text(json.dumps(rows))
-    return source
-
-
 @pytest.mark.parametrize("fragments", [
     ["  THIS is  A housing MATTER. "],
     [" no CONFLICT reported.", "the PROPERTY is IN California.", " I  need help with HOUSING."],
@@ -146,20 +122,11 @@ def test_freezes_preserve_deterministic_versioned_cohorts(
     assert revision == "heldout-v2:" + sha256(refinement.read_bytes()).hexdigest()
 
     alternate = source.with_name("alternate.json")
-    # An incomplete earlier manifest cannot remove the actual paired-study reserve.
-    # Reserve every non-paired addition case except two so an omission becomes observable.
-    paired_set = set(previous.finqa_ids)
-    withheld = tuple(
-        f"SYN/{i}/page_1.pdf-1" for i in range(0, 80, 2)
-        if f"SYN/{i}/page_1.pdf-1" not in paired_set and i not in {50, 14}
-    )
-    alternate.write_text(previous.model_copy(update={"finqa_ids": withheld}).model_dump_json())
-    freeze_refinement_holdout.freeze(source, alternate, source.with_name("alternate-result.json"))
-    alternative = HeldoutManifest.model_validate_json(
-        source.with_name("alternate-result.json").read_bytes()
-    )
-    assert set(alternative.finqa_ids).isdisjoint(paired_set)
-    assert set(alternative.finqa_ids[:2]) == {"SYN/50/page_1.pdf-1", "SYN/14/page_1.pdf-1"}
+    alternate.write_text(previous.model_copy(update={"finqa_ids": ("SYN/50/page_1.pdf-1",)}).model_dump_json())
+    rejected = source.with_name("alternate-result.json")
+    with pytest.raises(ValueError, match="canonical paired FinQA cohort"):
+        freeze_refinement_holdout.freeze(source, alternate, rejected)
+    assert not rejected.exists()
 
 
 @pytest.mark.parametrize("workflow", ["finqa", "intake"])

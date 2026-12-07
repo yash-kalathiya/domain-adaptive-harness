@@ -7,12 +7,9 @@ from pathlib import Path
 
 from pydantic import TypeAdapter
 
-from dah.benchmarks import FINQA_TEST_SHA256, FinQARow, FinQASelection, validate_intake_holdout
+from dah import benchmarks
+from dah.benchmarks import FINQA_TEST_SHA256, validate_intake_holdout
 from dah.heldout import FrozenIntakeCase, HeldoutManifest
-
-
-def select_cases(rows: list[FinQARow]) -> tuple[str, ...]:
-    return FinQASelection.from_rows(rows).paired_cases()
 
 
 def freeze(source: Path, intake: Path, output: Path) -> None:
@@ -20,11 +17,11 @@ def freeze(source: Path, intake: Path, output: Path) -> None:
     digest = sha256(corpus).hexdigest()
     if digest != FINQA_TEST_SHA256:
         raise ValueError("Input does not match the pinned FinQA test corpus")
-    rows = TypeAdapter(list[FinQARow]).validate_json(corpus)
+
     cases = TypeAdapter(tuple[FrozenIntakeCase, ...]).validate_json(intake.read_bytes())
     validate_intake_holdout(cases)
     manifest = HeldoutManifest(
-        version=2, finqa_source_sha256=digest, finqa_ids=select_cases(rows), intake=cases
+        version=2, finqa_source_sha256=digest, finqa_ids=benchmarks.FINQA_PAIRED_IDS, intake=cases
     )
     payload = manifest.model_dump_json(indent=2).encode() + b"\n"
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

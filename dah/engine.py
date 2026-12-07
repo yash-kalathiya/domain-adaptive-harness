@@ -11,14 +11,13 @@ from langgraph.graph.state import CompiledStateGraph
 from langsmith import tracing_context
 from pydantic import JsonValue, ValidationError
 
+from dah import domain
 from dah.contracts import Candidate, Evidence, Outcome, Result, RunConfig, TraceEvent
 from dah.domain import (
     JSON_OBJECT,
     AdapterManifest,
     PreparedTask,
     finance_tokens,
-    manifest,
-    prompt,
     retrieve,
     tokens,
     tool_registry,
@@ -92,7 +91,7 @@ class Execution:
         self.calculation: Candidate | None = None
         if adapter is not None and config.arm != "A3":
             raise ValueError("An adapter override requires A3")
-        self.adapter = (adapter or manifest(prepared.task.domain)) if config.arm == "A3" else None
+        self.adapter = (adapter or domain.manifest(prepared.task.domain)) if config.arm == "A3" else None
         tokenize = finance_tokens if self.adapter and prepared.task.domain == "finqa" else tokens
         evidence = initial_evidence(prepared, config, tokenize)
         self.available = {row.evidence_id for row in evidence}
@@ -109,7 +108,7 @@ class Execution:
         self.messages = [
             Message(
                 role="user",
-                content=prompt(prepared, evidence, config.arm, self.adapter),
+                content=domain.prompt(prepared, evidence, config.arm, self.adapter),
             )
         ]
         self.event(

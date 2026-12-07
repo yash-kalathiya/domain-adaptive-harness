@@ -44,6 +44,9 @@ No inference results inform selection. Findings apply to this supported
 binary arithmetic slice. Public FinQA exposure during pretraining remains
 possible.
 
+The freeze command now uses the recorded six IDs on the pinned corpus rather
+than selecting them again with the current parser.
+
 Before any model run, the six FinQA programs agreed with the upstream
 `eval_program` arithmetic results at five decimal places. The local scorer
 accepted those answers with the source cells and rejected perturbed answers
@@ -67,29 +70,34 @@ and adapter revisions. The published runs predate the full preflight below.
 
 For new runs, declare the expected settings independently of the serving API.
 The paired runner requires a service that supports `X-DAH-Study-Pins`. Before
-queueing each Evaluation Run, the API compares the declared model name and
-revision, manifest, prompt, Domain Adapter, budgets, and scorer to its resolved
+queueing each Evaluation Run, the API compares the declared service build, model name and
+revision, manifest, prompt source, Domain Adapter content, budgets, and scorer to its resolved
 configuration. A2 expects `disabled`; A3 expects the workflow's declared
 adapter revision. A mismatch returns HTTP 412 with the field and both values;
 an incomplete or malformed pin set returns HTTP 422. The runner also checks
 each arm's returned configuration and revisions at submission and completion,
 and rejects unmatched paired snapshots or task IDs.
 
-The example below gives the protocol pins for this checkout. The scorer
+Compute the pins from the intended checkout, not the running service. The scorer
 revision is the SHA-256 of the concatenated `numeric` and `score` function
 sources in `dah/benchmarks.py`. Set `DAH_MODEL_REVISION` to the intended weights
 and runtime revision; the API checks the configured value and does not attest
 to the weights loaded by the inference server.
 
-```sh
+```bash
 manifest_digest=$(sha256sum "$DAH_HELDOUT_MANIFEST" | cut -d' ' -f1)
+read -r service prompt intake_adapter finqa_adapter scorer <<< "$(uv run --locked python -c '
+from dah.api import SERVICE_REVISION, SCORER_REVISION, pinned_prompt, pinned_adapter
+print(SERVICE_REVISION, pinned_prompt(), pinned_adapter("intake"), pinned_adapter("finqa"), SCORER_REVISION)
+')"
 uv run --locked python -m scripts.run_study paired --cases 6 \
+  --service-revision "$service" \
   --benchmark-revision "heldout-v2:$manifest_digest" \
   --model-revision "$DAH_MODEL_REVISION" \
   --model-name qwen3-4b \
-  --prompt-revision pilot-6 \
-  --intake-adapter-revision intake-1 --finqa-adapter-revision finqa-3 \
-  --scorer-revision 0ce23439b49a18b2fc9c899d09bb50f1e94e57c74aea6506537a79e3183dc47c \
+  --prompt-revision "$prompt" \
+  --intake-adapter-revision "$intake_adapter" --finqa-adapter-revision "$finqa_adapter" \
+  --scorer-revision "$scorer" \
   --model-calls 15 --tool-calls 10 --context-bytes 6500 \
   --task-seconds 120 --output-tokens 1024 \
   --output data/python-paired.json

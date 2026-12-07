@@ -14,6 +14,23 @@ from dah.heldout import FrozenIntakeCase, HeldoutManifest
 
 FINQA_REVISION = "0f16e2867befa6840783e58be38c9efb9229d742"
 FINQA_TEST_SHA256 = "831dbfb2e785dbc227f895ce3f24046433467aec67b09db2bd6ac7692a8a30dc"
+# Membership of the published cohorts on the pinned corpus. Do not recompute
+# these exclusions with the live parser or operand eligibility rules.
+FINQA_PAIRED_IDS = (
+    "MS/2013/page_139.pdf-2", "C/2008/page_22.pdf-4", "HIG/2004/page_140.pdf-2",
+    "VNO/2014/page_57.pdf-2", "GS/2012/page_189.pdf-3", "AMT/2006/page_113.pdf-3",
+)
+FINQA_PILOT_RESERVE_IDS = (
+    "UNP/2011/page_33.pdf-3", "SNA/2013/page_84.pdf-2",
+    "AES/2001/page_33.pdf-2", "AMT/2008/page_107.pdf-2", "C/2015/page_96.pdf-3",
+    "DRE/2005/page_30.pdf-2", "ETR/2004/page_212.pdf-3", "GRMN/2006/page_68.pdf-1",
+    "GS/2014/page_165.pdf-3", "GS/2017/page_86.pdf-2", "GS/2017/page_86.pdf-3",
+    "GS/2017/page_86.pdf-4", "JPM/2015/page_137.pdf-3", "KHC/2018/page_132.pdf-1",
+    "LMT/2014/page_50.pdf-3", "LMT/2014/page_91.pdf-3", "MKTX/2012/page_42.pdf-2",
+    "NKE/2009/page_43.pdf-1", "NWS/2019/page_116.pdf-2", "RSG/2012/page_93.pdf-1",
+    "SLB/2012/page_56.pdf-1", "UNP/2007/page_25.pdf-4", "UPS/2016/page_114.pdf-2",
+    "ZBH/2015/page_57.pdf-2",
+)
 # Declared cohorts of binary operations. Upstream IDs are retained in results.
 FINQA_IDS = {
     "development": (
@@ -337,6 +354,10 @@ def finqa_known_cases() -> set[str]:
     return {case_id for ids in FINQA_IDS.values() for case_id in ids}
 
 
+def finqa_refinement_reserve() -> set[str]:
+    return finqa_known_cases().union(FINQA_PILOT_RESERVE_IDS, FINQA_PAIRED_IDS)
+
+
 def validate_refinement_cases(task_ids: Iterable[str], reserve: Iterable[str]) -> None:
     reserved_reports = {finqa_report_id(case_id) for case_id in reserve}
     if any(finqa_report_id(case_id) in reserved_reports for case_id in task_ids):
@@ -386,26 +407,13 @@ class FinQASelection:
     def from_rows(cls, rows: Iterable[FinQARow]) -> "FinQASelection":
         return cls(tuple((row, op) for row in rows if (op := table_binary_operation(row))))
 
-    def pilot_reserve(self) -> set[str]:
-        ordered = self.ordered("42")
-        return finqa_known_cases() | {row.id for row, _ in ordered[:24]}
-
     def ordered(self, namespace: str) -> list[tuple[FinQARow, str]]:
         return sorted(
             self.eligible, key=lambda pair: sha256(f"{namespace}:{pair[0].id}".encode()).digest()
         )
 
-    def paired_cases(self) -> tuple[str, ...]:
-        return self.select(self.pilot_reserve(), namespace="heldout-v2:42", quota=3)
-
-    def refinement_reserve(self) -> set[str]:
-        # Reproduce the paired cohort from the pinned corpus, not the candidate manifest.
-        return self.pilot_reserve().union(self.paired_cases())
-
-    def refinement_cases(self, prior_ids: Iterable[str]) -> tuple[str, ...]:
-        return self.select(
-            self.refinement_reserve().union(prior_ids), namespace="refinement-v1:42", quota=2,
-        )
+    def refinement_cases(self) -> tuple[str, ...]:
+        return self.select(finqa_refinement_reserve(), namespace="refinement-v1:42", quota=2)
 
     def select(self, reserve: Iterable[str], *, namespace: str, quota: int) -> tuple[str, ...]:
         used_reports = {finqa_report_id(case_id) for case_id in reserve}
@@ -467,8 +475,7 @@ class Benchmarks:
         if self.refinement:
             if source_digest != FINQA_TEST_SHA256:
                 raise ValueError("Refinement requires the pinned FinQA test corpus")
-            selection = FinQASelection.from_rows(FinQARow.model_validate(row) for row in rows)
-            validate_refinement_cases(manifest.finqa_ids, selection.refinement_reserve())
+            validate_refinement_cases(manifest.finqa_ids, finqa_refinement_reserve())
         records = {row["id"]: row for row in rows if row["id"] in manifest.finqa_ids}
         if records.keys() != set(manifest.finqa_ids):
             raise ValueError("Frozen FinQA split includes unknown case IDs")

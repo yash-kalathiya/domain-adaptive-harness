@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 BENCHMARK_REVISION_HEADER = "X-DAH-Benchmark-Revision"
 MODEL_REVISION_HEADER = "X-DAH-Model-Revision"
@@ -34,6 +34,7 @@ class StudyPins(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
+    service: RevisionPin
     benchmark: RevisionPin
     model: RevisionPin
     model_name: RevisionPin
@@ -45,6 +46,13 @@ class StudyPins(BaseModel):
     context_bytes: int = Field(gt=0)
     task_seconds: int = Field(gt=0)
     output_tokens: int = Field(gt=0)
+
+    @field_validator("model")
+    @classmethod
+    def pinned_model(cls, value: str) -> str:
+        if any(word in value.casefold() for word in ("unpinned", "placeholder")):
+            raise ValueError("Expected a pinned model revision, not a placeholder")
+        return value
 
     def mismatches(self, revisions: dict[str, str]) -> list[str]:
         expected = {key: str(value) for key, value in self.model_dump().items()}

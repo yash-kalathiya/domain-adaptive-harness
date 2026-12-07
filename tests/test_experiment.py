@@ -7,7 +7,6 @@ from pathlib import Path
 import httpx
 import pytest
 from pydantic import ValidationError
-from test_heldout import selection_source  # noqa: F401 - shared synthetic fixture
 
 from dah import store as storage
 from dah.benchmarks import Benchmark, Example, Reference
@@ -282,17 +281,27 @@ def test_evaluator_rejects_known_case_or_report_without_trusting_freeze(case_id:
     ("SYN/50/page_1.pdf-1", True, None),  # fresh case from the pinned corpus
 ])
 def test_cli_validates_provenance_before_model_requests(
-    selection_source: Path,  # noqa: F811 - pytest injects the imported fixture
+    selection_source: Path,
     case_id: str, pin_source: bool, error: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     directory = selection_source.parent
     rows = json.loads(selection_source.read_bytes())
+    rows[29]["table"][1][1] = "812"
+    rows[29]["qa"].update(program="subtract(812, 20)", exe_ans="792")
     if case_id.endswith("-99"):
         rows.append({**rows[29], "id": case_id, "qa": {
             **rows[29]["qa"], "program": "divide(80, 20)", "exe_ans": "4",
         }})
-        selection_source.write_text(json.dumps(rows))
+    selection_source.write_text(json.dumps(rows))
+
+    # A later parser can stop supporting a historical case without unreserving its report.
+    from dah import benchmarks
+
+    original_numeric = benchmarks.numeric
+    monkeypatch.setattr(
+        benchmarks, "numeric", lambda text: None if text == "812" else original_numeric(text),
+    )
     cohort = directory / "manifest.json"
     corpus_digest = sha256(selection_source.read_bytes()).hexdigest()
     if pin_source:

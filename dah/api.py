@@ -16,7 +16,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import ValidationError
 
-from dah import engine
+from dah import domain, engine
 from dah.benchmarks import Benchmarks, numeric, score
 from dah.contracts import (
     BENCHMARK_REVISION_HEADER,
@@ -28,7 +28,6 @@ from dah.contracts import (
     StudyPins,
     TraceEvent,
 )
-from dah.domain import manifest
 from dah.engine import Execution, execute
 from dah.model import Model, OpenAIModel
 from dah.scripted import fixture_model
@@ -50,6 +49,15 @@ SERVICE_REVISION = source_revision()
 SCORER_REVISION = sha256((getsource(numeric) + getsource(score)).encode()).hexdigest()
 
 
+def pinned_prompt() -> str:
+    return f"{engine.PROMPT_REVISION}:{sha256(getsource(domain.prompt).encode()).hexdigest()}"
+
+
+def pinned_adapter(workflow: str) -> str:
+    adapter = domain.manifest(workflow)
+    return f"{adapter.version}:{sha256(adapter.model_dump_json().encode()).hexdigest()}"
+
+
 def revisions(
     config: RunConfig,
     benchmarks: Benchmarks,
@@ -65,7 +73,7 @@ def revisions(
         if config.model_profile == "local" and local_model
         else "scripted-development-v1",
         "prompt": engine.PROMPT_REVISION,
-        "adapter": manifest(config.workflow).version if config.arm == "A3" else "disabled",
+        "adapter": domain.manifest(config.workflow).version if config.arm == "A3" else "disabled",
     }
 
     if pinned:
@@ -83,6 +91,8 @@ def revisions(
         output_tokens = signature(local_model.complete).parameters["max_tokens"].default
         snapshot.update(
             model_name=local_model.name,
+            prompt=pinned_prompt(),
+            adapter=pinned_adapter(config.workflow) if config.arm == "A3" else "disabled",
             scorer=SCORER_REVISION,
             model_calls=str(engine.STEP_LIMIT),
             tool_calls=str(engine.TOOL_LIMIT),
