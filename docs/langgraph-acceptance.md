@@ -10,7 +10,7 @@ Earlier pilot reporting in [the milestone results](milestone-results.md) kept th
 
 [`tests/runtime_acceptance.py`](../tests/runtime_acceptance.py) and [`tests/test_runtime_acceptance.py`](../tests/test_runtime_acceptance.py) provide a reusable, deterministic pytest HTTP acceptance suite driven through `POST /runs`, `GET /runs/{run_id}`, `GET /runs/{run_id}/results`, and `GET /runs/{run_id}/traces` against `create_app(..., model_transport=...)` with `httpx.MockTransport` and synthetic `dev.json` FinQA fixtures (zero network access, zero model weights, and zero private dataset reads).
 
-The suite covers both **Intake Triage** (`intake`) and **FinQA** (`finqa`) workflows across both `python` and `langgraph` (`56` test cases total):
+The suite covers both **Intake Triage** (`intake`) and **FinQA** (`finqa`) workflows across both `python` and `langgraph` (`56` test cases total). It exercises the real LangGraph scheduler with scripted model replies. The parity claims are limited to the tested contract, not independent orchestration or real-model equivalence.
 
 - **HTTP lifecycle (`submit` / `status` / `results` / `traces`)**: Verifies HTTP `202` queued submission, completion polling, `Result` scoring/usage/latency fields, and ordered `TraceEvent` capture (`configuration`, `model_start`, `model`, `tool`, `verification`, `terminal`) under both `local` (mocked HTTP) and `fixture` profiles.
 - **Budgets and deadlines**:
@@ -38,12 +38,12 @@ uv run --offline --locked --group comparison mypy dah scripts tests
 | Capability | `langgraph` vs `python` status | Observed evidence |
 | --- | --- | --- |
 | HTTP `submit`/`status`/`results`/`traces` | Full parity | Identical `RunRecord`, `Result`, and `TraceEvent` lifecycle for `intake` and `finqa`. |
-| Supported workflows, splits, arms, profiles | Full parity | Supports `fixture`/`intake`/`finqa`, `development`/`heldout`, `A0`–`A3`, and `fixture`/`local` (unlike `deepseek`, which `dah/api.py` limits to `development` `A2`/`A3` `local`). |
+| Supported workflows, splits, arms, profiles | Same API guards | The API applies the same workflow and split restrictions to Python and LangGraph. The new comparison exercises development fixtures, not every configuration. DeepSeek is restricted to local development A2/A3. |
 | Model request format & tool allowlists | Full parity | Uses shared `Execution.step()`, `OpenAIModel`, `tool_registry()`, `prompt()`, and `Domain Adapter` manifests. |
-| Auxiliary network isolation | Full parity | `execute()` wraps `graph.ainvoke(...)` in `langsmith.tracing_context(enabled=False)`. |
+| LangSmith tracing | Disabled in the graph path | `execute()` wraps `graph.ainvoke(...)` in `langsmith.tracing_context(enabled=False)`; this is not a general network isolation guarantee. |
 | Budgets (`STEP_LIMIT`, `TOOL_LIMIT`, `CONTEXT_BUDGET`, `length`, `TIME_LIMIT`) | Full parity | Enforced inside `Execution` and `asyncio.timeout(TIME_LIMIT)`; `recursion_limit = STEP_LIMIT + 2` allows clean `exhausted` termination. |
 | One format retry & one verifier revision | Full parity | Identical `format_retry` and `verification` branching and trace output across both workflows. |
-| Accepted result release & benchmark isolation | Full parity | `RunStore.save()` releases `Result.candidate` only after acceptance; evaluator references stay outside model requests and traces. |
+| Accepted result release & benchmark isolation | Matched in tested paths | The shared `Execution` releases accepted candidates and the store persists results. The scorer receives evaluator references separately after execution. |
 
 ## Gaps
 
