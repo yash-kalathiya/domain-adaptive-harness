@@ -14,6 +14,7 @@ from pydantic import JsonValue, ValidationError
 from dah.contracts import Candidate, Evidence, Outcome, Result, RunConfig, TraceEvent
 from dah.domain import (
     JSON_OBJECT,
+    AdapterManifest,
     PreparedTask,
     finance_tokens,
     manifest,
@@ -67,6 +68,8 @@ class Execution:
         model: Model,
         trace_id: str,
         on_event: Callable[[TraceEvent], None] | None = None,
+        *,
+        adapter: AdapterManifest | None = None,
     ):
         self.prepared = prepared
         self.config = config
@@ -87,7 +90,9 @@ class Execution:
         self.format_retry: Literal["available", "pending", "used"] = "available"
         self.final_only = False
         self.calculation: Candidate | None = None
-        self.adapter = manifest(prepared.task.domain) if config.arm == "A3" else None
+        if adapter is not None and config.arm != "A3":
+            raise ValueError("An adapter override requires A3")
+        self.adapter = (adapter or manifest(prepared.task.domain)) if config.arm == "A3" else None
         tokenize = finance_tokens if self.adapter and prepared.task.domain == "finqa" else tokens
         evidence = initial_evidence(prepared, config, tokenize)
         self.available = {row.evidence_id for row in evidence}
