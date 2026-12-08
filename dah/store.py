@@ -6,6 +6,7 @@ from uuid import uuid4
 from pydantic import TypeAdapter
 
 from dah.contracts import Result, RunConfig, RunRecord, RunStatus, TraceEvent
+from dah.official import OfficialConfig, OfficialRun
 
 TRACE_LIST = TypeAdapter(list[TraceEvent])
 
@@ -58,6 +59,10 @@ class RunStore:
                 run_id TEXT NOT NULL REFERENCES runs(run_id),
                 event TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS official_runs (
+                run_id TEXT PRIMARY KEY,
+                record TEXT NOT NULL
+            );
         """)
 
     def close(self) -> None:
@@ -73,6 +78,20 @@ class RunStore:
 
     def get(self, run_id: str) -> RunRecord | None:
         return _record(self.db, run_id)
+
+    def save_official(
+        self, config: OfficialConfig, revisions: dict[str, str], metrics: dict[str, float]
+    ) -> OfficialRun:
+        run = OfficialRun(run_id=uuid4().hex, config=config, revisions=revisions, metrics=metrics)
+        self.db.execute(
+            "INSERT INTO official_runs(run_id, record) VALUES (?,?)",
+            (run.run_id, run.model_dump_json()),
+        )
+        return run
+
+    def get_official(self, run_id: str) -> OfficialRun | None:
+        row = self.db.execute("SELECT record FROM official_runs WHERE run_id=?", (run_id,)).fetchone()
+        return OfficialRun.model_validate_json(row[0]) if row else None
 
     def claim(self) -> RunRecord | None:
         row = self.db.execute(

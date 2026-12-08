@@ -9,6 +9,7 @@ from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from inspect import getsource, signature
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Annotated
 from uuid import uuid4
 
@@ -30,6 +31,9 @@ from dah.contracts import (
 )
 from dah.engine import Execution, execute
 from dah.model import Model, OpenAIModel
+from dah.official import OfficialConfig, OfficialRun, official_root
+from dah.official import evaluate as evaluate_official
+from dah.run_metrics import SavedMetrics, summarize
 from dah.scripted import fixture_model
 from dah.store import RunStore
 
@@ -216,6 +220,7 @@ def create_app(
     benchmark_dir = Path(os.environ.get("DAH_FINQA", "data/finqa"))
     heldout_manifest = os.environ.get("DAH_HELDOUT_MANIFEST")
     model_url = os.environ.get("DAH_MODEL_URL")
+    evaluator_dir = official_root()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -260,6 +265,29 @@ def create_app(
                     store.close()
 
     app = FastAPI(title="Domain-Adaptive Harness", lifespan=lifespan)
+
+    @app.post("/runs/official", status_code=201)
+    async def score_submission(config: OfficialConfig, store: Store) -> OfficialRun:
+        if evaluator_dir is None:
+            raise HTTPException(404, "Official scoring is not configured")
+        try:
+            pins, metrics = await asyncio.to_thread(evaluate_official, config, evaluator_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Configured evaluator input not found") from exc
+        except (ValueError, TypeError, KeyError, AssertionError) as exc:
+            raise HTTPException(422, "Invalid evaluator inputs or scorer revision") from exc
+        except ImportError as exc:
+            raise HTTPException(503, "Official scorer dependencies are missing") from exc
+        except TimeoutExpired as exc:
+            raise HTTPException(504, "Official scorer exceeded its time limit") from exc
+        return store.save_official(config, {**pins, "service": SERVICE_REVISION}, metrics)
+
+    @app.get("/runs/official/{run_id}")
+    async def official_result(run_id: str, store: Store) -> OfficialRun:
+        result = store.get_official(run_id)
+        if result is None:
+            raise HTTPException(404, "Official Evaluation Run not found")
+        return result
 
     @app.post("/runs", status_code=202)
     async def submit(
@@ -313,6 +341,10 @@ def create_app(
     @app.get("/runs/{run_id}/results")
     async def results(run: ExistingRun, store: Store) -> list[Result]:
         return store.results(run.run_id)
+
+    @app.get("/runs/{run_id}/metrics")
+    async def metrics(run: ExistingRun, store: Store) -> SavedMetrics:
+        return summarize(store.results(run.run_id), run.config.task_limit)
 
     @app.get("/runs/{run_id}/traces")
     async def traces(run: ExistingRun, store: Store) -> list[TraceEvent]:
