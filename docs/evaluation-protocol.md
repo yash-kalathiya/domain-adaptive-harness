@@ -1,6 +1,8 @@
-# Finance and legal evaluation protocol: approval draft (#33)
+# Finance and legal evaluation protocol (#33)
 
-**Status:** Design for maintainer decision. This document authorizes nothing. No dataset is admitted, no cohort frozen, no rights verified, no scorer approved, no run executed, and no test case opened. No approval is claimed here; approval belongs to the maintainer. Implementation proceeds only through existing tickets after the checklist in section 8 is signed. Statements marked *proposed* are policies for confirmation, not observations. Requirements are distinguished from decisions still pending.
+**Status:** Proposed design for maintainer decision. This document authorizes nothing. No dataset is admitted, no cohort is frozen, no rights are verified, no scorer or confidence mapping is approved, no run is executed, and no test case is opened. Approval belongs to the maintainer. Statements marked *proposed* are policies for confirmation, not observations. Requirements of the proposed design are distinguished from decisions still pending in section 8.
+
+**Pinned base:** `0876f661d6f671c89f63c1b9a5e3784e1325d1c1`. Pinned upstream scorer references are listed in section 1.
 
 ## 1. Scope and per-track contracts
 
@@ -8,15 +10,17 @@ Three tracks are selected, legal first: Learned Hands Housing, then CUAD, then F
 
 | Order | Workflow | Track | Primary comparison measure |
 | --- | --- | --- | --- |
-| 1 | Legal issue spotting | LegalBench Learned Hands Housing | Balanced accuracy on the approved binary output, unresolved counted incorrect within the true class; also report raw accuracy, false positives, false negatives, unresolved, and the upstream metric if different. |
-| 2 | Contract clause extraction | CUAD | Native ranked spans: corpus-level AUPR primary; P@80 and P@90 as companions. Exact annotated span match is a diagnostic only, never the headline. |
-| 3 | Financial-report calculation | FinQA | Execution accuracy under the upstream program contract for both arms; program accuracy secondary. An answer-only variant requires separate approval before any run and yields no official-score claim. |
+| 1 | Legal issue spotting | LegalBench Learned Hands Housing | Native upstream balanced accuracy computed by LegalBench `evaluation.py` with its built-in generation normalization. Report that native score separately from any materially different local normalization, extraction, or unresolved-handling policy. Cover both true classes (`Yes` and `No`) and log failures. Under the approved binary contract, failures count as incorrect within their true class, reported alongside the native score rather than substituted into it. |
+| 2 | Contract clause extraction | CUAD | Native ranked spans carrying calibrated probability: corpus-level AUPR primary, with P@80 and P@90 companions. Exact annotated span match is a diagnostic only, never the headline. A native ranked claim is conditional on the frozen `[0,1]` confidence mapping and the failure gate in section 4. |
+| 3 | Financial-report calculation | FinQA | Execution accuracy under the pinned upstream program contract for both arms; program accuracy secondary. The invalid/unsupported-to-miss submission mapping requires a preimplementation parity gate and may not be assumed to exist in any wrapper. An answer-only variant requires separate approval before any run and yields no official-score claim. |
+
+Pinned upstream scorer references: [LegalBench `evaluation.py`](https://github.com/HazyResearch/legalbench/blob/b46bf4ffae90524b2b72aaa30e7745fe9db64481/evaluation.py), [CUAD `evaluate.py`](https://github.com/The-Atticus-Project/cuad/blob/67faa0e6023b04fcaae6cc09497ab00e5d63a2a2/evaluate.py), and [FinQA `code/evaluate/evaluate.py`](https://github.com/czyssrs/FinQA/blob/0f16e2867befa6840783e58be38c9efb9229d742/code/evaluate/evaluate.py).
 
 A local scorer, including any existing implementation, is a proposal until parity evidence is accepted; it is not approval. FiNER-139, tax, and precedent search are out until separately admitted. No AI-generated headline cases; deterministic acceptance tests only. None of these measures establishes firm intake decisions, contract approval, real legal advice, or finance-wide competence. "Broader validation" means new independent source groups and predeclared wider task coverage where feasible, not a claim of an additional validated profession.
 
 ## 2. Arms and scope of the first comparison
 
-Use fixed local Qwen3-4B Q4_K_M, one verified model artifact and runtime, fixed context, decoding, and concurrency, with paired identical cases. Compare a direct one-call response with the fixed versioned harness. Both arms receive the same task definition, case evidence, scorer contract, and authorized source document; no oracle passages, answers, or curated per-case hints. The harness adds task recipes, read-only deterministic tools, source/span checks, and versioned process guidance; this is a package comparison, not a claim about one component. The firm Intake Triage adapter is not an eligible baseline. No learned instructions, adaptive effort, gold-triggered retries, or new tools during a run.
+Use fixed local Qwen3-4B Q4_K_M, one verified model artifact and runtime, fixed context, decoding, and concurrency, with paired identical cases. Compare a direct one-call response with the fixed versioned harness. Both arms receive the same task definition, case evidence, scorer contract, and authorized source document; no oracle passages, answers, or curated per-case hints. The harness adds task recipes, read-only deterministic tools, source and span checks, and versioned process guidance; this is a package comparison, not a claim about one component. The firm Intake Triage adapter is not an eligible baseline. No learned instructions, adaptive effort, gold-triggered retries, or new tools during a run.
 
 For CUAD full-document comparison, allocate only contracts whose complete input fits both the direct prompt and the harness worst-case planned context, including tool messages. Apply one frozen tokenization and eligibility rule before allocation; log exclusions and any runtime truncation or overflow as failures. Evaluate longer contracts only under a separately approved matched-input variant.
 
@@ -24,51 +28,89 @@ For CUAD full-document comparison, allocate only contracts whose complete input 
 
 - **Gold isolation:** gold, scorer feedback, and evaluation traces stay evaluator-side and never enter harness or learner context.
 - **Auditable prior exposure:** record smoke, pilot, refinement, and tuning exposure per source group; audit across partitions and against prior pins; fail closed where strict-separation linkage cannot be verified.
-- **Freeze before test:** freeze per-arm run definition, model digest and runtime, scorer, release manifest, allowed evidence, prompts, recipes, tools, policy, effort limits, hardware profile, and analysis script before any confirmation case is opened.
-- **Dev-only development:** published development/training material only for design, examples, smoke, regression, and sizing. Official test material only for untouched confirmation.
+- **Freeze before test:** freeze per-arm run definition, model digest and runtime, scorer, confidence mapping, release manifest, allowed evidence, prompts, recipes, tools, policy, effort limits, hardware profile, and analysis script before any confirmation case is opened.
+- **Dev-only development:** published development or training material only for design, examples, smoke, regression, calibration, parity verification, and sizing. Official test material only for untouched confirmation.
 
-Cohorts: a representative development subset by predeclared strata; a separate, explicitly nonrepresentative stress set covering unit/period confusion, issue ambiguity, missing clauses, repeated spans, and long documents, reported separately and never folded into primary results; a frozen source-group-disjoint core confirmation cohort; and a broader validation cohort of additional independent groups with predeclared wider coverage, reported separately if the pool permits. Allocate evaluator-side before inspecting predictions. Group by filing/issuer, narrative or near-duplicate group, and contract/template family. Dev, stress, core, and broader lanes do not overlap, and no case moves lanes after outcomes are seen. Retire any cohort used to guide changes. Unknown pretraining exposure remains a limitation. Every allocated case is retained with a reason; exclusions are reported with counts and never silently dropped.
+Cohorts: a representative development subset by predeclared strata; a separate, explicitly nonrepresentative stress set covering unit or period confusion, issue ambiguity, missing clauses, repeated spans, and long documents, reported separately and never folded into primary results; a frozen source-group-disjoint core confirmation cohort; and a broader validation cohort of additional independent groups with predeclared wider coverage, reported separately if the pool permits. Allocate evaluator-side before inspecting predictions. Group by filing or issuer, narrative or near-duplicate group, and contract or template family. Dev, stress, core, and broader lanes do not overlap, and no case moves lanes after outcomes are seen. Retire any cohort used to guide changes. Unknown pretraining exposure remains a limitation. Every allocated case is retained with a reason; exclusions are reported with counts and never silently dropped.
 
 ## 4. CUAD native ranked measurement
 
-CUAD uses native ranked spans. Primary is corpus-level AUPR; P@80 and P@90 are companions. Official category handling, span matching, and pooling are fixed by `evaluation-benchmark-contracts.md`.
+Official category handling, span matching, and pooling are fixed by `evaluation-benchmark-contracts.md`. This section states the measurement policy that governs the CUAD native claim.
 
-**Frozen confidence mechanism:** each arm emits a declared per-candidate ranking score from a mechanism fixed in the run definition, either the model's token log-probability for the emitted span under the frozen decoding configuration, or a deterministic declared candidate enumeration order when the runtime cannot expose scores. No post hoc score construction, no fabricated confidence, no rank derived from gold. If neither arm can produce a legitimate comparable score, the official ranked claim is withheld and only the diagnostic is reported.
+### 4.1 Native ranked contract
 
-**Denominator policy:** every allocated contract and category is retained. Unparseable output, timeout, context overflow, and abstention are failures ranked below all valid candidates, not dropped. Report numerator, denominator, and abstention counts per category and for the corpus.
+CUAD uses native ranked spans. Each candidate carries span text and a `probability`; an empty list means no clause for that query. The pinned upstream `evaluate.py` evaluates predictions across a global fixed probability threshold grid (`0.99` down through `0.01`, then `0.001`, then `0`). Consequently, pure rank ordering, arbitrary enumeration order, or raw token log-probability is not interchangeable with calibrated probability. The native primary measure is corpus-level AUPR; P@80 and P@90 are companions. Exact annotated span match is a diagnostic only.
 
-**Proposed recomputation:** a corpus-level paired cluster bootstrap. The cluster unit is the contract/template family. For each of 10,000 replicates under a fixed seed, resample clusters with replacement, rebuild each arm's pooled per-category ranked predictions from sampled clusters only, recompute AUPR, P@80, and P@90 with the frozen scorer, and take the paired difference, harness minus direct. Report the 95% percentile interval of that difference, the full-cohort point estimate, cluster counts, and category breakdowns. Replicate count, seed, and any stratification are confirmed before freeze; this is a proposed policy, not a measurement.
+### 4.2 Frozen confidence mapping
+
+Require one justified, comparable `[0,1]` confidence mapping across both arms, validated and frozen strictly on development data before test freeze. That mapping is not decided in this document. There is no ordinal fallback for the native claim: if the arms cannot produce legitimate, comparable `[0,1]` scores under the frozen mapping, withhold native ranked CUAD claims, namely AUPR, P@80, and P@90, and report diagnostics only. No fabricated confidence, no post hoc score construction, and no gold-driven conversion of raw outputs.
+
+### 4.3 Scorer semantics
+
+The pinned evaluator infers category from the item `id`, pools predictions per category, and matches spans using word-level Jaccard similarity of at least `0.5`, with a substring exception for the `Parties` category. It computes corpus-level AUPR as primary and P@80 and P@90 as companions. Exact annotated span match remains a diagnostic alongside positive and negative strata and overlap diagnostics.
+
+### 4.4 Failures, empty lists, and the mandatory gate
+
+Under the frozen prediction mapping, execution or contract failures (unparseable output, timeout, context truncation or overflow, omission) map to an empty candidate list (`[]`) for that query ID. Do not inject fake low-ranked placeholder candidates.
+
+Retain the full allocated query denominator in native scoring. Do not claim that all failures count as incorrect in native CUAD scores: on gold negatives, meaning absent clauses, an empty list can be indistinguishable in native scores from a legitimate negative prediction. Enforce mandatory separate failure telemetry, covering counts and rates of parse failure, timeout, truncation or overflow, omission, and legitimate no-clause predictions, reported by arm, category, and evaluator-side post-run gold positive and negative strata. Enforce a mandatory pre-frozen failure gate that disqualifies native claims if its failure bounds are breached.
+
+### 4.5 Proposed paired cluster bootstrap
+
+The proposed recomputation is a corpus-level paired cluster bootstrap. The cluster unit is the contract or template family. For each replicate under a fixed seed, resample clusters with replacement, rebuild each arm's pooled per-category ranked predictions from sampled clusters only, recompute AUPR, P@80, and P@90 with the frozen scorer, and take the paired difference, harness minus direct.
+
+Because the scorer infers category from the item `id`, each duplicated cluster occurrence in a bootstrap replicate must receive unique evaluation-only IDs that preserve the original category semantics encoded in the ID. These IDs remain evaluator-side and are never shown to either arm. Evaluate both arms on the exact same cluster draws per replicate, using the identical seed and sampled cluster multiset, so the comparison remains paired.
+
+Pre-specify and freeze handling of undefined or degenerate replicates before test runs. Examples include draws containing zero gold positives in a category or across the corpus, which make AUPR, P@80, or P@90 undefined. Use a frozen rule such as stratified cluster resampling or explicit conditional acceptance with reported degenerate-replicate counts, rather than silent dropping or arbitrary zero substitution. Report the 95 percent percentile interval of the paired difference, the full-cohort point estimate, cluster counts, and category breakdowns. A replicate count of 10,000 and the seed are proposed policies, not measurements, and are confirmed before freeze.
 
 ## 5. Decision rules and sizing
 
-Proposed, to be confirmed: a positive candidate needs at least +5 percentage points on that track's primary measure, a paired 95% cluster-level interval lower bound above zero, and no increase in observed prespecified serious errors, with serious-error uncertainty reported rather than zero observations read as safety. Report paired counts where scores are case-level, plus class and cluster breakdowns. Claim gains only on separately frozen confirmation, per track; do not pool the three tasks into one headline number.
+Proposed, to be confirmed: a positive candidate needs at least a 5 percentage point gain on that track's primary measure, a paired 95 percent cluster-level interval lower bound above zero, and no increase in observed prespecified serious errors, with serious-error uncertainty reported rather than zero observations read as safety. Report paired counts where scores are case-level, plus class and cluster breakdowns. Claim gains only on separately frozen confirmation, per track; do not pool the three tasks into one headline number.
 
-Serious errors: unsupported source or number attributed as fact (FinQA); fabricated supporting narrative facts or spans (Learned Hands); invented spans, or absence reported after incomplete coverage (CUAD). Classify with frozen evaluator rules or blinded adjudication; report unassessable cases with counts. Unresolved, invalid, and timeout results count as unsuccessful with denominators retained.
+Serious errors: unsupported source or number attributed as fact (FinQA); fabricated supporting narrative facts or spans (Learned Hands); invented spans, or absence reported after incomplete coverage (CUAD). Classify with frozen evaluator rules or blinded adjudication; report unassessable cases with counts. Operational failures, including unresolved, invalid, and timeout results, count as unsuccessful with denominators retained; how they affect a native CUAD score is governed by section 4 and its failure gate.
 
-Proposed envelope: direct arm one call; harness no more than four model calls and eight deterministic tool calls per case; 256 generated tokens per call for issue spotting and up to 512 for FinQA/CUAD, with no per-case difficulty scaling. Harness median latency no more than 2x direct, p95 no more than 3x, and median total tokens no more than 3x, with absolute caps agreed on the target host before confirmation. These are proposed thresholds, not observations.
+Proposed envelope: direct arm one call; harness no more than four model calls and eight deterministic tool calls per case; 256 generated tokens per call for issue spotting and up to 512 for FinQA and CUAD, with no per-case difficulty scaling. Harness median latency no more than twice direct, p95 no more than three times direct, and median total tokens no more than three times direct, with absolute caps agreed on the target host before confirmation. These are proposed thresholds, not observations.
 
-Dev-only sizing: estimate paired discordance and cluster structure on development material, then simulate or cluster-resample against the proposed effect and interval under a capped runtime. Report chosen case and independent cluster counts, detectable effect, and precision. No sample size is asserted here because none has been derived; the seven-case smoke does not establish one. If the eligible pool or budget cannot support the rule, label the analysis exploratory rather than claiming equivalence from a wide interval.
+Dev-only sizing: estimate paired discordance and cluster structure on development material, then simulate or cluster-resample against the proposed effect and interval under a capped runtime. Report chosen case and independent cluster counts, detectable effect, and precision. No sample size is asserted here because none has been derived. If the eligible pool or budget cannot support the rule, label the analysis exploratory rather than claiming equivalence from a wide interval.
 
 ## 6. Complete official split comparability lane
 
 A separate lane may compare on the complete, unchanged official split with the official method and scorer, only if rights and permissibility are confirmed and both arms produce the required inputs. An official method applied to a subset or changed input, or a substituted local scorer, is not a published comparison and must not be labeled one. This lane is pending maintainer permission; if it is not permissible, no official-score claim is made.
 
+If this lane overlaps the held-out confirmation cohort, it is not independent evidence from confirmation. It requires the same pre-test freeze, and official-split scores must never be reused to tune prompts, mappings, or thresholds.
+
 ## 7. Evaluation artifact, hardware, and seams
 
-Capture per case: correctness, support or grounding where independently checkable, serious errors, unresolved or parse failures, timeouts, call counts, input and output tokens, latency median and p95, CPU/GPU utilization, peak RAM/VRAM where attributable, hardware and runtime identity, concurrency, units, sampling window, and missingness. Unsupported readings are not zero. Report preprocessing/index and operator or evaluator review costs separately. Preserve the legacy HTTP clients, Python reference behavior, and paired study seams: fixed randomized or balanced arm order, serial calls in the reference run, comparable hardware load, retrieval by run ID after restart, pairing only compatible runs, and failed attempts and exclusions saved with reasons.
+Capture per case: correctness, support or grounding where independently checkable, serious errors, unresolved or parse failures, timeouts, call counts, input and output tokens, latency median and p95, CPU and GPU utilization, peak RAM and VRAM where attributable, hardware and runtime identity, concurrency, units, sampling window, and missingness. Unsupported readings are not zero. Report preprocessing and index costs and operator or evaluator review costs separately. Preserve the legacy HTTP clients, Python reference behavior, and paired study seams: fixed randomized or balanced arm order, serial calls in the reference run, comparable hardware load, retrieval by run ID after restart, pairing only compatible runs, and failed attempts and exclusions saved with reasons.
 
-## 8. Maintainer decision checklist
+## 8. Maintainer decision gates
 
-Each item is a decision still pending, not an approval already given.
+Sections 1 through 7 state requirements of the proposed design. They are not approvals and bind only if the relevant gate below is approved. Every item in this section is a decision still pending.
 
-1. Admit the three tracks with legal first and the direct-versus-harness package comparison.
+### Gate A: Design approval, authorizing development prototyping and parity work only
+
+1. Admit the three selected tracks in the stated order and the direct-versus-harness package comparison.
 2. Accept `evaluation-benchmark-contracts.md` as the governing per-track contract, including the FinQA execution contract and any separately approved answer-only variant.
-3. Confirm CUAD native ranked AUPR as primary with P@80 and P@90 companions, and accept or revise the frozen confidence mechanism.
-4. Confirm or revise the bootstrap recomputation, denominator policy, and serious-error definitions and ranges.
-5. Confirm or revise the proposed effect, interval, envelope, and absolute caps.
-6. Approve cohort sizing after dev-only evidence, and name the core and broader lanes.
-7. Confirm rights, licenses, redistributability, and whether the complete official split lane is permissible.
-8. Confirm the frozen run definitions and hardware profile before any confirmation case is opened.
-9. State whether planning approval is granted. Planning approval does not authorize confirmation runs, restricted-data publication, or harness promotion.
+3. Confirm CUAD native ranked AUPR as primary with P@80 and P@90 companions, and accept or revise the requirement for one justified, comparable `[0,1]` confidence mapping validated and frozen on development, including the no-ordinal-fallback rule and the exact dev validation criteria.
+4. Confirm or revise the CUAD empty-list failure mapping, the mandatory separate failure telemetry, and the pre-frozen failure gate.
+5. Confirm or revise the CUAD cluster-bootstrap specification, including the cluster unit, paired identical draws, unique evaluation-only IDs that preserve category semantics, handling of undefined or degenerate replicates, replicate count, and seed.
+6. Confirm or revise Learned Hands Housing native-upstream versus custom-policy reporting, coverage of both true classes, and failure logging.
+7. Confirm or revise the FinQA preimplementation parity gate criteria for the invalid and unsupported-to-miss submission mapping, without asserting that any wrapper already supports it.
+8. Confirm or revise the proposed effect, interval, envelope, absolute caps, and serious-error definitions and ranges.
+9. Approve or revise any non-official variant designs, including the FinQA answer-only variant and any CUAD matched-input variant.
+10. State whether design approval is granted. Gate A does not authorize data admission, test execution, restricted-data publication, or harness promotion.
 
-#33 remains open until these items are resolved.
+### Gate B: Data admission and test execution approval
+
+1. Sign off on verified dataset hashes, licenses, privacy conditions, and contract or filing-use terms before admission; no rights are verified by assumption.
+2. Sign off on dev-only validation evidence, including the dev-frozen CUAD confidence mapping, a passed FinQA parity gate, the exposure audit, and cohort allocation and sizing.
+3. Confirm the frozen run, scorer, prompt, confidence mapping, and hardware artifacts before opening any held-out confirmation case.
+4. State whether data admission and test execution are granted.
+
+### Gate C: Published comparability approval
+
+1. Grant separate permission to execute and publish an official-split comparison only after verifying redistribution and publication rights, complete unmodified official splits, and full upstream contract compliance.
+2. Acknowledge non-independence if the official split overlaps the held-out confirmation cohort, under the same pre-test freeze, with no reuse of official-split scores for tuning.
+3. State whether published comparability is granted.
+
+No gate is approved by this document. #33 remains open until the applicable decisions are recorded.
