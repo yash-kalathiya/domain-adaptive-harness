@@ -15,5 +15,7 @@
 
    Run the Standards and Spec reviews before the merge decision. If the
    candidate changes, review the final diff with the updated head SHA.
+   For bounded single-file tasks delegated to Hydrogen, follow
+   [Hydrogen handoffs](hydrogen-handoffs.md) before requesting reviewers.
 4. Push the feature branch and open the PR. Check its **Python checks** job
    and hand the link and review findings to Yash. Yash decides when to merge.
