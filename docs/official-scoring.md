@@ -20,4 +20,16 @@ POST `/runs/official` with `{"track":"cuad","cohort":"example","submission":"mod
 
 Full integration still needs approved dataset/split ingestion and case grouping, model-visible prompt construction, conversion of model outputs to each official format (including CUAD confidence), linking scored outputs to their originating inference runs, and paired reporting with scoped hardware telemetry. This endpoint is a scorer acceptance seam, not that full path.
 
-For upstream fixture testing, set `DAH_UPSTREAM_TEST_SCORERS` to the directory containing the four pinned files and run `python -m pytest -q tests/test_upstream_parity.py`. The fixtures are synthetic and not benchmark results. Official code alone does not establish comparability to published scores: also match dataset release and split, coverage, input context, output/ranking format, and evaluation setup. A scored subset is not a full official benchmark result. No official test benchmark or model matrix was run as part of this change.
+For upstream fixture verification, run the central verifier, which stages the four pinned upstream files in a fresh temporary directory, verifies their SHA-256 digests, sets `DAH_UPSTREAM_TEST_SCORERS`, and runs `tests/test_upstream_parity.py` plus all `tests/test_gatea_*_probe.py` probes with zero skips allowed:
+
+```sh
+env -u PYTHONPATH -u PYTHONHOME uv run --locked --group official python -m scripts.verify_official_scorers
+```
+
+For offline verification using an already-downloaded local directory containing the four pinned files, pass `--source-dir`:
+
+```sh
+env -u PYTHONPATH -u PYTHONHOME uv run --locked --group official python -m scripts.verify_official_scorers --source-dir /path/to/scorers
+```
+
+The fixtures are synthetic and not benchmark results. Official code alone does not establish comparability to published scores: also match dataset release and split, coverage, input context, output/ranking format, and evaluation setup. A scored subset is not a full official benchmark result. No official test benchmark or model matrix was run as part of this change.

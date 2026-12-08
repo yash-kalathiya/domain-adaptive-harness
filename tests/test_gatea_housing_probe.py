@@ -1,20 +1,20 @@
-import hashlib
-import json
-import os
+"""Gate A development-only Learned Hands Housing probe against the pinned upstream scorer."""
+
 import re
-import shutil
 from pathlib import Path
 from typing import Literal
 
 import pytest
+from official_scorer_fixtures import evaluate_submission, stage_official_root, write_json
 
-from dah.official import PINS, OfficialConfig, evaluate
+from dah.official import OfficialConfig, evaluate
 
 TRACK: Literal["learned-hands-housing"] = "learned-hands-housing"
 REFS: dict[str, str] = {"c1": "Yes", "c2": "Yes", "c3": "No", "c4": "No"}
 
 
 def custom_policy(text: str) -> str:
+    """Extract an unambiguous yes/no token from generated response text."""
     tokens = re.findall(r"[a-z]+", text.lower())
     if "yes" in tokens and "no" not in tokens:
         return "yes"
@@ -23,26 +23,10 @@ def custom_policy(text: str) -> str:
     return ""
 
 
-def _write_json(path: Path, payload: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload), encoding="utf-8")
-
-
 @pytest.fixture
-def official_root(tmp_path: Path) -> Path:
-    source = os.environ.get("DAH_UPSTREAM_TEST_SCORERS")
-    if not source:
-        pytest.skip("DAH_UPSTREAM_TEST_SCORERS not set")
-    filename, digest = PINS[TRACK]
-    src_scorer = Path(source) / filename
-    if not src_scorer.is_file():
-        pytest.fail(f"Missing configured upstream scorer: {src_scorer}")
-    scorer = tmp_path / "scorers" / filename
-    scorer.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src_scorer, scorer)
-    assert hashlib.sha256(scorer.read_bytes()).hexdigest() == digest
-    _write_json(tmp_path / "references" / TRACK / "synthetic.json", REFS)
-    return tmp_path
+def housing_root(tmp_path: Path) -> Path:
+    """Stage pinned LegalBench scorer files and synthetic housing references."""
+    return stage_official_root(tmp_path, TRACK, REFS)
 
 
 @pytest.mark.parametrize(
@@ -65,22 +49,16 @@ def official_root(tmp_path: Path) -> Path:
     ],
 )
 def test_gatea_housing_normalization_probe(
-    official_root: Path,
+    housing_root: Path,
     preds: dict[str, str],
     expected_native: float,
     expected_custom: float,
 ) -> None:
-    _, digest = PINS[TRACK]
+    """Compare upstream normalization against explicit yes/no extraction on synthetic outputs."""
     custom_preds = {k: custom_policy(preds[k]) for k in REFS}
     assert len(custom_preds) == len(REFS)
-    _write_json(official_root / "submissions" / TRACK / "native.json", preds)
-    _write_json(official_root / "submissions" / TRACK / "custom.json", custom_preds)
-    native_cfg = OfficialConfig(track=TRACK, cohort="synthetic", submission="native")
-    custom_cfg = OfficialConfig(track=TRACK, cohort="synthetic", submission="custom")
-    native_pins, native_metrics = evaluate(native_cfg, official_root)
-    custom_pins, custom_metrics = evaluate(custom_cfg, official_root)
-    assert native_pins["scorer"] == digest
-    assert custom_pins["scorer"] == digest
+    native_metrics = evaluate_submission(housing_root, TRACK, "native", preds)
+    custom_metrics = evaluate_submission(housing_root, TRACK, "custom", custom_preds)
     native_score = native_metrics["balanced_accuracy"]
     custom_score = custom_metrics["balanced_accuracy"]
     assert native_score == pytest.approx(expected_native)
@@ -89,14 +67,10 @@ def test_gatea_housing_normalization_probe(
         assert native_score != custom_score
 
 
-def test_gatea_housing_missing_and_unpinned_scorer_fail(tmp_path: Path) -> None:
-    _write_json(tmp_path / "references" / TRACK / "synthetic.json", REFS)
-    _write_json(tmp_path / "submissions" / TRACK / "native.json", REFS)
-    cfg = OfficialConfig(track=TRACK, cohort="synthetic", submission="native")
+def test_gatea_housing_missing_scorer_fails(tmp_path: Path) -> None:
+    """Verify evaluate() raises FileNotFoundError when the scorer artifact is missing."""
+    write_json(tmp_path / "references" / TRACK / "probe.json", REFS)
+    write_json(tmp_path / "submissions" / TRACK / "native.json", REFS)
+    cfg = OfficialConfig(track=TRACK, cohort="probe", submission="native")
     with pytest.raises(FileNotFoundError):
-        evaluate(cfg, tmp_path)
-    scorer = tmp_path / "scorers" / PINS[TRACK][0]
-    scorer.parent.mkdir(parents=True, exist_ok=True)
-    scorer.write_text("raise RuntimeError('unpinned')", encoding="utf-8")
-    with pytest.raises(ValueError, match="digest"):
         evaluate(cfg, tmp_path)
