@@ -2,7 +2,7 @@
 
 **Status:** Proposed design for maintainer decision. This document authorizes nothing. No dataset is admitted, no cohort is frozen, no rights are verified, no scorer or confidence mapping is approved, no run is executed, and no test case is opened. Approval belongs to the maintainer. Statements marked *proposed* are policies for confirmation, not observations. Requirements of the proposed design are distinguished from decisions still pending in section 8.
 
-**Pinned base:** `0876f661d6f671c89f63c1b9a5e3784e1325d1c1`. Pinned upstream scorer references are listed in section 1.
+**Pinned base:** `d3e6bc91f17513d5d0c0993f76a3c9ba7f3de933`. Pinned upstream scorer references are listed in section 1.
 
 ## 1. Scope and per-track contracts
 

@@ -1,6 +1,6 @@
 # Benchmark Contracts Annex (#33)
 
-**Scope:** Governing per-track evaluation contracts referenced by `docs/evaluation-protocol.md` (pinned base `a209605c8a166b38450e1ef2412bed01872671c6`). Arm definitions, run envelopes, cohort sizing procedures, hardware telemetry, and general decision rules reside in `docs/evaluation-protocol.md` and are not duplicated here.
+**Scope:** Governing per-track evaluation contracts referenced by `docs/evaluation-protocol.md` (pinned base `d3e6bc91f17513d5d0c0993f76a3c9ba7f3de933`). Arm definitions, run envelopes, cohort sizing procedures, hardware telemetry, and general decision rules reside in `docs/evaluation-protocol.md` and are not duplicated here.
 **Status:** Draft for maintainer decision. Approval belongs solely to the maintainer. No dataset admission, cohort freeze, rights verification, scorer parity sign-off, test-case inspection, code change, or empirical observation is claimed here.
 
 ## 1. Cross-Track Contract Governance
