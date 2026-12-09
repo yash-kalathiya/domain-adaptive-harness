@@ -6,6 +6,7 @@ import argparse
 import csv
 import hashlib
 import hmac
+import io
 import json
 import re
 import sys
@@ -18,7 +19,6 @@ from typing import Any
 EXPECTED_COLUMNS: tuple[str, str, str] = ("index", "text", "answer")
 VALID_ANSWERS: frozenset[str] = frozenset({"Yes", "No"})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_READ_CHUNK_SIZE = 65536
 
 
 class AuditError(ValueError):
@@ -38,18 +38,14 @@ def normalize_narrative(text: str) -> str:
     return " ".join(normalized.split())
 
 
-def compute_file_sha256(path: Path, *, role: str = "input") -> str:
-    """Compute the lowercase SHA256 hex digest of a local file without loading raw rows."""
-    if not path.is_file():
-        raise AuditError(f"Missing or non-file {role} TSV input")
-    digest = hashlib.sha256()
+def _read_tsv_bytes(path: Path, *, role: str) -> bytes:
+    """Read the raw bytes of a local TSV file once for hashing and parsing."""
     try:
-        with path.open("rb") as handle:
-            while chunk := handle.read(_READ_CHUNK_SIZE):
-                digest.update(chunk)
-    except OSError as exc:
-        raise AuditError(f"Unable to read {role} TSV input") from exc
-    return digest.hexdigest()
+        if not path.is_file():
+            raise AuditError(f"Missing or non-file {role} TSV input")
+        return path.read_bytes()
+    except OSError:
+        raise AuditError(f"Unable to read {role} TSV input") from None
 
 
 def _validate_expected_sha256(expected_sha256: str) -> str:
@@ -59,17 +55,16 @@ def _validate_expected_sha256(expected_sha256: str) -> str:
     return normalized
 
 
-def _parse_tsv(path: Path, *, role: str, allow_empty: bool) -> list[_ParsedRow]:
-    if not path.is_file():
-        raise AuditError(f"Missing or non-file {role} TSV input")
+def _parse_tsv_bytes(raw_bytes: bytes, *, role: str, allow_empty: bool) -> list[_ParsedRow]:
     rows: list[_ParsedRow] = []
     try:
-        with path.open("r", encoding="utf-8", newline="") as handle:
+        text_content = raw_bytes.decode("utf-8")
+        with io.StringIO(text_content, newline="") as handle:
             reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
             try:
                 header = next(reader)
-            except StopIteration as exc:
-                raise AuditError(f"Malformed {role} TSV: empty file") from exc
+            except StopIteration:
+                raise AuditError(f"Malformed {role} TSV: empty file") from None
             if tuple(header) != EXPECTED_COLUMNS:
                 raise AuditError(
                     f"Malformed {role} TSV header: expected columns index, text, answer"
@@ -101,12 +96,10 @@ def _parse_tsv(path: Path, *, role: str, allow_empty: bool) -> list[_ParsedRow]:
                         answer=answer,
                     )
                 )
-    except UnicodeDecodeError as exc:
-        raise AuditError(f"Malformed {role} TSV: file is not valid UTF-8") from exc
-    except csv.Error as exc:
-        raise AuditError(f"Malformed {role} TSV: invalid tab-separated record") from exc
-    except OSError as exc:
-        raise AuditError(f"Unable to read {role} TSV input") from exc
+    except UnicodeDecodeError:
+        raise AuditError(f"Malformed {role} TSV: file is not valid UTF-8") from None
+    except csv.Error:
+        raise AuditError(f"Malformed {role} TSV: invalid tab-separated record") from None
 
     if not allow_empty and not rows:
         raise AuditError(f"Malformed {role} TSV: dataset contains zero data rows")
@@ -226,17 +219,19 @@ def audit_housing_development(
 ) -> dict[str, Any]:
     """Run a read-only aggregate audit on a local Housing Development TRAIN TSV."""
     normalized_expected = _validate_expected_sha256(expected_sha256)
-    train_sha256 = compute_file_sha256(train_path, role="TRAIN")
+    train_bytes = _read_tsv_bytes(train_path, role="TRAIN")
+    train_sha256 = hashlib.sha256(train_bytes).hexdigest()
     if not hmac.compare_digest(train_sha256, normalized_expected):
         raise AuditError("TRAIN TSV SHA256 verification failed: digest mismatch")
 
-    train_rows = _parse_tsv(train_path, role="TRAIN", allow_empty=False)
+    train_rows = _parse_tsv_bytes(train_bytes, role="TRAIN", allow_empty=False)
 
     prior_sha256: str | None = None
     prior_rows: list[_ParsedRow] | None = None
     if prior_exposure_path is not None:
-        prior_sha256 = compute_file_sha256(prior_exposure_path, role="prior-exposure")
-        prior_rows = _parse_tsv(prior_exposure_path, role="prior-exposure", allow_empty=True)
+        prior_bytes = _read_tsv_bytes(prior_exposure_path, role="prior-exposure")
+        prior_sha256 = hashlib.sha256(prior_bytes).hexdigest()
+        prior_rows = _parse_tsv_bytes(prior_bytes, role="prior-exposure", allow_empty=True)
 
     return {
         "audit": "housing_admission",
