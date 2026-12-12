@@ -65,11 +65,11 @@ Pre-specify and freeze handling of undefined or degenerate replicates before tes
 
 ## 5. Decision rules and sizing
 
-Proposed, to be confirmed: a positive candidate needs at least a 5 percentage point gain on that track's primary measure, a paired 95 percent cluster-level interval lower bound above zero, and no increase in observed prespecified serious errors, with serious-error uncertainty reported rather than zero observations read as safety. Report paired counts where scores are case-level, plus class and cluster breakdowns. Claim gains only on separately frozen confirmation, per track; do not pool the three tasks into one headline number.
+Use the planning bar recorded in section 8. Report paired counts where scores are case-level, plus class and cluster breakdowns. Claim gains only on separately frozen confirmation, per track; do not pool the three tasks into one headline number.
 
 Serious errors: unsupported source or number attributed as fact (FinQA); fabricated supporting narrative facts or spans (Learned Hands); invented spans, or absence reported after incomplete coverage (CUAD). Classify with frozen evaluator rules or blinded adjudication; report unassessable cases with counts. Operational failures, including unresolved, invalid, and timeout results, count as unsuccessful with denominators retained; how they affect a native CUAD score is governed by section 4 and its failure gate.
 
-Proposed envelope: direct arm one call; harness no more than four model calls and eight deterministic tool calls per case; 256 generated tokens per call for issue spotting and up to 512 for FinQA and CUAD, with no per-case difficulty scaling. Harness median latency no more than twice direct, p95 no more than three times direct, and median total tokens no more than three times direct, with absolute caps agreed on the target host before confirmation. These are proposed thresholds, not observations.
+Effort policy: the direct arm is one model call. Do not impose fixed model-turn or tool-call counts on the harness; allow multi-turn runs and record actual effort. A step makes progress when it finds new relevant evidence, checks a previously untested possibility, or resolves a specific uncertainty. Repeating a search or rephrasing prior reasoning does not count. Stop with a supported answer, return unresolved when no useful next step remains, or log a timeout at the predeclared deadline. Retain timeouts as operational failures in the allocated case denominator and apply each track's native submission contract separately. Measure both arms on authorized Housing development cases and use those measurements to propose one wall-clock deadline shared by both arms on the target host. The deadline value and other absolute host limits remain open. Use the provisional relative cost limits in section 8.
 
 Dev-only sizing: estimate paired discordance and cluster structure on development material, then simulate or cluster-resample against the proposed effect and interval under a capped runtime. Report chosen case and independent cluster counts, detectable effect, and precision. No sample size is asserted here because none has been derived. If the eligible pool or budget cannot support the rule, label the analysis exploratory rather than claiming equivalence from a wide interval.
 
@@ -85,7 +85,16 @@ Capture per case: correctness, support or grounding where independently checkabl
 
 ## 8. Maintainer decision gates
 
-Sections 1 through 7 state requirements of the proposed design. They are not approvals and bind only if the relevant gate below is approved. Every item in this section is a decision still pending.
+### Recorded decisions for study planning
+
+- Require a frozen core cohort and a separate confirmation cohort from unused source groups. If source-group independence cannot be verified, label the results exploratory. No release, cohort membership, or size is approved by this decision.
+- Size the study against a gain of at least 5 percentage points on the track's primary measure, a paired 95 percent cluster-level interval entirely above zero, and no observed increase in predefined serious errors. Report serious-error uncertainty. Insufficient precision supports an exploratory result, not a claim of no effect.
+- Use provisional relative cost limits of 2 times median latency, 3 times p95 latency, and 3 times median total tokens. Latency and token trade-offs may be revised before the study freeze, not in response to held-out results. These are study-level criteria, not per-case turn limits.
+- Record serious errors separately from ordinary wrong answers, using arm-blind review for ambiguous cases and reporting unassessable cases separately. Held-out error details remain evaluator-side; use development data for fixes rather than tuning against held-out feedback.
+- Begin with development-only checks of the native task contracts. Defer answer-only FinQA, shortened-document CUAD, and a separate full-split published comparison. Progression from development checks to benchmarking requires separate approval.
+- For the first Housing checkpoint, use authorized development cases from both true classes. Verify native balanced accuracy for both arms; separately log blank outputs and timeouts and check for invented narrative facts. Passing this checkpoint validates measurement, not model or harness efficacy. Exact releases and cases are not admitted by this decision.
+
+These decisions do not grant full protocol approval or authorize data admission, held-out execution, or publication. The remaining choices below are subject to their respective gates.
 
 ### Gate A: Design approval, authorizing development prototyping and parity work only
 
@@ -96,8 +105,8 @@ Sections 1 through 7 state requirements of the proposed design. They are not app
 5. Confirm or revise the CUAD cluster-bootstrap specification, including the cluster unit, paired identical draws, unique evaluation-only IDs that preserve category semantics, handling of undefined or degenerate replicates, replicate count, and seed.
 6. Confirm or revise Learned Hands Housing native-upstream versus custom-policy reporting, coverage of both true classes, and failure logging.
 7. Confirm or revise the FinQA preimplementation parity gate criteria for the invalid and unsupported-to-miss submission mapping, without asserting that any wrapper already supports it.
-8. Confirm or revise the proposed effect, interval, envelope, absolute caps, and serious-error definitions and ranges.
-9. Approve or revise any non-official variant designs, including the FinQA answer-only variant and any CUAD matched-input variant.
+8. Validate the progress rule on development cases and choose the shared operational deadline and other absolute host limits; freeze the relative cost limits before held-out evaluation.
+9. Defer non-official variant designs unless approved separately.
 10. State whether design approval is granted. Gate A does not authorize data admission, test execution, restricted-data publication, or harness promotion.
 
 ### Gate B: Data admission and test execution approval
@@ -113,4 +122,4 @@ Sections 1 through 7 state requirements of the proposed design. They are not app
 2. Acknowledge non-independence if the official split overlaps the held-out confirmation cohort, under the same pre-test freeze, with no reuse of official-split scores for tuning.
 3. State whether published comparability is granted.
 
-No gate is approved by this document. #33 remains open until the applicable decisions are recorded.
+The limited design approval and recorded planning decisions do not complete any remaining gate. #33 remains open.
